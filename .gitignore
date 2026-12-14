@@ -1,0 +1,11 @@
+# Runtime swarm state, logs, artifacts, contexts, and managed worktrees (NEVER commit)
+.data/
+
+# UI build dependencies (ui/dist/dashboard.html is prebuilt for zero-install plugin usage)
+ui/node_modules/
+
+# OS & temporary files
+.DS_Store
+*.log
+*.tmp
+*.bak

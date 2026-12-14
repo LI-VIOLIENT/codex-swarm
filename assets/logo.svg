@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="hexGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+  </defs>
+  <!-- Center coordinator hex -->
+  <polygon points="64,34 86,47 86,73 64,86 42,73 42,47" fill="url(#hexGrad)" stroke="#0F172A" stroke-width="3.5" stroke-linejoin="round"/>
+  <!-- Satellite worker hexes -->
+  <polygon points="64,14 74,20 74,31 64,37 54,31 54,20" fill="#38BDF8" stroke="#0F172A" stroke-width="2.5" stroke-linejoin="round"/>
+  <polygon points="99,36 109,42 109,53 99,59 89,53 89,42" fill="#34D399" stroke="#0F172A" stroke-width="2.5" stroke-linejoin="round"/>
+  <polygon points="99,72 109,78 109,89 99,95 89,89 89,78" fill="#38BDF8" stroke="#0F172A" stroke-width="2.5" stroke-linejoin="round"/>
+  <polygon points="64,92 74,98 74,109 64,115 54,109 54,98" fill="#34D399" stroke="#0F172A" stroke-width="2.5" stroke-linejoin="round"/>
+  <polygon points="29,72 39,78 39,89 29,95 19,89 19,78" fill="#38BDF8" stroke="#0F172A" stroke-width="2.5" stroke-linejoin="round"/>
+  <polygon points="29,36 39,42 39,53 29,59 19,53 19,42" fill="#34D399" stroke="#0F172A" stroke-width="2.5" stroke-linejoin="round"/>
+  <!-- Terminal chevron inside coordinator hex -->
+  <polyline points="54,53 63,60 54,67" fill="none" stroke="#FFFFFF" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="66" y1="67" x2="75" y2="67" stroke="#FFFFFF" stroke-width="4.5" stroke-linecap="round"/>
+</svg>

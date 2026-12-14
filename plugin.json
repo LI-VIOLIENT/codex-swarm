@@ -1,0 +1,21 @@
+{
+  "name": "codex-swarm",
+  "displayName": "Codex Swarm",
+  "version": "0.3.0",
+  "author": {
+    "name": "LI-VIOLIENT",
+    "url": "https://github.com/LI-VIOLIENT"
+  },
+  "homepage": "https://github.com/LI-VIOLIENT/codex-swarm",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LI-VIOLIENT/codex-swarm"
+  },
+  "description": "Connect local OpenAI Codex CLI as a v0.3 multi-agent orchestration fleet inside Antigravity, with lossless content-addressed artifact handoffs, durable DAG pipelines, managed Git worktree tracking, multi-chat context isolation, 24-worker concurrency guard, and a live fleet MCP App dashboard.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Spawn a 3-worker Codex swarm to audit, review, and suggest fixes for this codebase",
+    "Have a Codex reviewer inspect my uncommitted git changes and report back",
+    "Run parallel Codex workers in isolated worktrees to implement and test two features"
+  ]
+}
