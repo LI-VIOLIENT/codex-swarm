@@ -3,24 +3,33 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   appendBoardPost,
-  listWorkers,
+  DEFAULT_MAX_CONCURRENT,
+  getMaxConcurrent,
   readJsonSafe,
+  reconcileWorker,
   resolveSwarm,
+  sendToWorker,
   spawnWorkers,
   swarmDir,
   validateWorkerName,
   withFileLock,
+  workerDir,
   writeJsonAtomic,
 } from "./swarm-core.mjs";
+import { sha256Buffer } from "./artifacts.mjs";
+import { parseWorkerVerdict, validatePreset, validateQualityProfile, VERDICT_PRESETS } from "./prompt-presets.mjs";
+import { getQuotaTierConfig, normalizeQuotaTier, QUOTA_TIERS } from "./quota-tiers.mjs";
+import { validateVerifyCmd } from "./verify.mjs";
 
 const NODE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const OCCUPIED = new Set(["dispatching", "running", "verifying"]);
+const ACTIVE_WORKER = new Set(["starting", "running", "cancelling"]);
+const ACTIVE = new Set(["pending", "ready", ...OCCUPIED, "awaiting_review"]);
+const UNSUCCESSFUL = new Set(["failed", "cancelled", "blocked"]);
+const MAX_NODES = 48;
 
 function nowIso() {
   return new Date().toISOString();
-}
-
-function makePipelineId() {
-  return `pipe-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
 }
 
 export function pipelinesDir(dataDir, swarmId) {
@@ -28,87 +37,144 @@ export function pipelinesDir(dataDir, swarmId) {
 }
 
 export function pipelinePath(dataDir, swarmId, pipelineId) {
+  if (typeof pipelineId !== "string" || !/^[a-z0-9][a-z0-9_-]*$/i.test(pipelineId)) {
+    throw new Error("Invalid pipelineId.");
+  }
   return path.join(pipelinesDir(dataDir, swarmId), `${pipelineId}.json`);
 }
 
-function validateDag(nodes) {
-  if (!Array.isArray(nodes) || nodes.length === 0) {
-    throw new Error("Pipeline requires a non-empty 'nodes' array.");
+function integer(value, field, min, max = Number.MAX_SAFE_INTEGER) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${field} must be an integer between ${min} and ${max}.`);
   }
-  if (nodes.length > 48) {
-    throw new Error("Pipeline exceeds maximum of 48 nodes.");
-  }
+  return value;
+}
 
+export function expandFanOutReduce({ nodes, fanOut, reduce } = {}) {
+  if (nodes !== undefined) throw new Error("nodes and fanOut/reduce are mutually exclusive.");
+  if (!fanOut || typeof fanOut !== "object" || Array.isArray(fanOut)) throw new Error("fanOut is required.");
+  const { prefix, n, tasks, ...shared } = fanOut;
+  if (typeof prefix !== "string" || !prefix) throw new Error("fanOut.prefix is required.");
+  if (typeof shared.brief !== "string" || !shared.brief.trim()) throw new Error("fanOut.brief is required.");
+  if ((n === undefined) === (tasks === undefined)) throw new Error("Specify exactly one of fanOut.n or fanOut.tasks.");
+  if (tasks !== undefined && (!Array.isArray(tasks) || tasks.some(t => typeof t !== "string" || !t.trim()))) {
+    throw new Error("fanOut.tasks must contain non-empty strings.");
+  }
+  if (reduce !== undefined && (!reduce || typeof reduce.id !== "string" || !NODE_ID_RE.test(reduce.id) ||
+      typeof reduce.brief !== "string" || !reduce.brief.trim())) {
+    throw new Error("reduce must be a node with id and brief.");
+  }
+  const count = integer(tasks ? tasks.length : n, "fanOut size", 1, MAX_NODES - (reduce ? 1 : 0));
+  const expanded = Array.from({ length: count }, (_, i) => {
+    const id = `${prefix}-${i + 1}`;
+    validateWorkerName(id);
+    return {
+      isolatedContext: true, ...shared, id, name: id,
+      sliceTarget: tasks ? tasks[i] : `Worker copy ${i + 1} of ${count}`,
+    };
+  });
+  if (reduce) {
+    expanded.push({ preset: "judge", ...reduce, dependsOn: expanded.map(n => n.id), inheritReports: true });
+  }
+  return expanded;
+}
+
+function normalizeNode(n) {
+  if (!n || typeof n.id !== "string" || !NODE_ID_RE.test(n.id)) throw new Error(`Invalid node id "${n?.id}".`);
+  const workerName = n.name ?? n.id;
+  validateWorkerName(workerName);
+  if (typeof n.brief !== "string" || !n.brief.trim()) throw new Error(`Node "${n.id}" needs a brief.`);
+  for (const field of ["dependsOn", "fromWorkers", "attachArtifacts", "addDirs"]) {
+    if (n[field] != null && !Array.isArray(n[field])) throw new Error(`${n.id}.${field} must be an array.`);
+  }
+  for (const field of ["isolatedContext", "skipGitRepoCheck", "verdictRequired"]) {
+    if (n[field] != null && typeof n[field] !== "boolean") throw new Error(`${n.id}.${field} must be boolean.`);
+  }
+  const reviewOf = n.reviewOf ?? null;
+  if (reviewOf !== null && (typeof reviewOf !== "string" || !NODE_ID_RE.test(reviewOf))) {
+    throw new Error(`Invalid reviewOf for "${n.id}".`);
+  }
+  const preset = validatePreset(reviewOf && (n.preset == null || n.preset === "") ? "audit" : n.preset);
+  const verdictRequired = Boolean(reviewOf || n.verdictRequired);
+  if (verdictRequired && !VERDICT_PRESETS.has(preset)) throw new Error("A verdict requires the audit or judge preset.");
+  if (reviewOf && ((n.mode && n.mode !== "exec") || (n.sandbox && n.sandbox !== "read-only") || n.worktree)) {
+    throw new Error(`reviewOf node "${n.id}" requires read-only exec in the author's checkout.`);
+  }
+  const verifyCmd = validateVerifyCmd(n.verifyCmd);
+  const dependencies = new Set(n.dependsOn || []);
+  if (reviewOf) dependencies.add(reviewOf);
+  return {
+    id: n.id, workerName, role: n.role || null, brief: n.brief.trim(), sliceTarget: n.sliceTarget ?? null,
+    dependsOn: [...dependencies], inheritReports: n.inheritReports !== false,
+    fromWorkers: n.fromWorkers || [], attachArtifacts: n.attachArtifacts || [],
+    cwd: n.cwd || null, mode: n.mode || "exec", sandbox: n.sandbox || "read-only",
+    worktree: Boolean(n.worktree), worktreeStrategy: n.worktreeStrategy || (n.worktree ? "managed" : null),
+    model: n.model || null, reasoningEffort: n.reasoningEffort || null, profile: n.profile || null,
+    addDirs: n.addDirs || [], reviewTarget: n.reviewTarget || null, skipGitRepoCheck: n.skipGitRepoCheck,
+    preset, qualityProfile: n.qualityProfile == null ? null : validateQualityProfile(n.qualityProfile),
+    isolatedContext: n.isolatedContext ?? false, verdictRequired, verifyCmd,
+    verifyTimeoutSec: integer(n.verifyTimeoutSec ?? 300, "verifyTimeoutSec", 1, 3600),
+    maxRevisions: n.maxRevisions == null ? null : integer(n.maxRevisions, "maxRevisions", 0),
+    reviewOf, reviewerId: null,
+    maxReviewRounds: reviewOf && n.maxReviewRounds != null ? integer(n.maxReviewRounds, "maxReviewRounds", 1) : null,
+    state: "pending", nextAction: "spawn", attempt: 0, turn: null, dispatchId: null, reservationId: null,
+    candidateTurn: null, completedTurn: null, verifyRevisions: 0, reviewRounds: 0, reviewRevisions: 0,
+    lastVerdict: null, lastVerify: null, transitions: [], startedAt: null, finishedAt: null,
+    error: null, errorCode: null,
+  };
+}
+
+function normalizeDag(nodes) {
+  if (!Array.isArray(nodes) || !nodes.length) throw new Error("Pipeline requires a non-empty 'nodes' array.");
+  if (nodes.length > MAX_NODES) throw new Error("Pipeline exceeds maximum of 48 nodes.");
+  const normalized = nodes.map(normalizeNode);
   const byId = new Map();
-  const workerNames = new Set();
-
-  for (const n of nodes) {
-    if (!n || typeof n !== "object") throw new Error("Each pipeline node must be an object.");
-    if (typeof n.id !== "string" || !NODE_ID_RE.test(n.id)) {
-      throw new Error(`Invalid node id "${n.id}". Use lowercase [a-z0-9_-].`);
-    }
-    if (byId.has(n.id)) {
-      throw new Error(`Duplicate pipeline node id "${n.id}".`);
-    }
-    const wName = n.name || n.id;
-    validateWorkerName(wName);
-    if (workerNames.has(wName)) {
-      throw new Error(`Duplicate worker name "${wName}" in pipeline.`);
-    }
-    if (!n.brief || !String(n.brief).trim()) {
-      throw new Error(`Pipeline node "${n.id}" is missing required 'brief'.`);
-    }
-    workerNames.add(wName);
-    byId.set(n.id, n);
+  const workers = new Set();
+  for (const node of normalized) {
+    if (byId.has(node.id)) throw new Error(`Duplicate pipeline node id "${node.id}".`);
+    if (workers.has(node.workerName)) throw new Error(`Duplicate worker name "${node.workerName}" in pipeline.`);
+    byId.set(node.id, node);
+    workers.add(node.workerName);
   }
-
-  // Check dependency existence & acyclicity via Kahn's algorithm
-  const inDegree = new Map();
-  const adj = new Map();
-  for (const n of nodes) {
-    inDegree.set(n.id, 0);
-    adj.set(n.id, []);
-  }
-  for (const n of nodes) {
-    const deps = Array.isArray(n.dependsOn) ? n.dependsOn : [];
-    for (const d of deps) {
-      if (!byId.has(d)) {
-        throw new Error(`Pipeline node "${n.id}" depends on unknown node "${d}".`);
-      }
-      if (d === n.id) {
-        throw new Error(`Pipeline node "${n.id}" cannot depend on itself.`);
-      }
-      adj.get(d).push(n.id);
-      inDegree.set(n.id, inDegree.get(n.id) + 1);
+  for (const critic of normalized) {
+    if (!critic.reviewOf) continue;
+    const author = byId.get(critic.reviewOf);
+    if (!author || author.reviewOf || author.reviewerId) {
+      throw new Error(`Invalid reviewOf "${critic.reviewOf}" for "${critic.id}". Each non-critic author can have only one critic.`);
     }
-  }
-
-  const queue = [];
-  for (const [id, deg] of inDegree.entries()) {
-    if (deg === 0) queue.push(id);
-  }
-  let visited = 0;
-  while (queue.length > 0) {
-    const cur = queue.shift();
-    visited++;
-    for (const nxt of adj.get(cur)) {
-      const nextDeg = inDegree.get(nxt) - 1;
-      inDegree.set(nxt, nextDeg);
-      if (nextDeg === 0) queue.push(nxt);
+    if (author.worktree && author.worktreeStrategy === "codex") {
+      throw new Error(`Cannot review "${author.id}" with worktreeStrategy "codex" because its checkout is unknown. Use the default "managed" worktree.`);
     }
+    author.reviewerId = critic.id;
+    author.maxReviewRounds = critic.maxReviewRounds;
   }
-  if (visited !== nodes.length) {
-    throw new Error("Pipeline contains a dependency cycle.");
+  // A normal consumer also waits for the author's critic. Include that implicit
+  // edge during cycle detection so a critic cannot wait for its own release.
+  const visiting = new Set();
+  const visited = new Set();
+  function visit(node) {
+    if (visited.has(node.id)) return;
+    if (visiting.has(node.id)) throw new Error("Pipeline contains a dependency cycle.");
+    visiting.add(node.id);
+    for (const id of node.dependsOn) {
+      const dep = byId.get(id);
+      if (!dep) throw new Error(`Pipeline node "${node.id}" depends on unknown node "${id}".`);
+      visit(dep);
+      if (dep.reviewerId && dep.reviewerId !== node.id) visit(byId.get(dep.reviewerId));
+    }
+    visiting.delete(node.id);
+    visited.add(node.id);
   }
+  normalized.forEach(visit);
+  return normalized;
 }
 
 export function listPipelines(dataDir, swarmId) {
   const dir = pipelinesDir(dataDir, swarmId);
   if (!fs.existsSync(dir)) return [];
-  return fs
-    .readdirSync(dir)
-    .filter((f) => f.endsWith(".json"))
-    .map((f) => readJsonSafe(path.join(dir, f)))
+  return fs.readdirSync(dir)
+    .filter(f => f.endsWith(".json"))
+    .map(f => readJsonSafe(path.join(dir, f)))
     .filter(Boolean)
     .sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
 }
@@ -120,286 +186,673 @@ export function getPipeline(dataDir, swarmId, pipelineId) {
 }
 
 function summarizePipelineStatus(pipeline) {
-  const counts = {
-    pending: 0,
-    ready: 0,
-    running: 0,
-    succeeded: 0,
-    failed: 0,
-    blocked: 0,
-    cancelled: 0,
-  };
-  for (const n of pipeline.nodes) {
-    counts[n.state] = (counts[n.state] || 0) + 1;
-  }
-  let overall = "running";
-  if (counts.running === 0 && counts.ready === 0 && counts.pending === 0) {
-    if (counts.failed > 0 || counts.blocked > 0) overall = "failed";
-    else if (counts.cancelled > 0 && counts.succeeded === 0) overall = "cancelled";
-    else overall = "completed";
-  }
+  const counts = Object.fromEntries([...ACTIVE, ...UNSUCCESSFUL, "succeeded"].map(s => [s, 0]));
+  for (const n of pipeline.nodes) counts[n.state]++;
+  const overall = pipeline.nodes.some(n => ACTIVE.has(n.state)) ? "running"
+    : counts.failed || counts.blocked ? "failed" : counts.cancelled ? "cancelled" : "completed";
   return { overall, counts };
 }
 
-/**
- * Reconcile pipeline node states against actual worker meta.json and launch any ready nodes
- * within the global 24-worker concurrency budget. Idempotent and safe under cross-process lock.
- */
-export function tickPipeline(dataDir, swarmId, pipelineId) {
-  const pFile = pipelinePath(dataDir, swarmId, pipelineId);
-  const lockPath = path.join(pipelinesDir(dataDir, swarmId), `.${pipelineId}.lock`);
-  if (!fs.existsSync(pFile)) return null;
+function transition(node, state, reason = null) {
+  if (node.state === state) return;
+  const at = nowIso();
+  node.transitions = [...(node.transitions || []), { from: node.state, to: state, at, turn: node.turn, reason }].slice(-20);
+  node.state = state;
+  node.finishedAt = ACTIVE.has(state) ? null : at;
+  node.queueReason = null;
+  if (state === "ready" && reason !== "unreserved") node.readyAt = at;
+  if (!ACTIVE.has(state)) node.nextAction = null;
+}
 
-  return withFileLock(lockPath, () => {
-    const pipeline = readJsonSafe(pFile);
-    if (!pipeline) return null;
+function fail(node, code, message, state = "failed") {
+  node.errorCode = code;
+  node.error = message;
+  transition(node, state, code);
+}
 
-    const workersByName = new Map(
-      listWorkers(dataDir, swarmId, { mutate: true }).map((w) => [w.name, w])
-    );
-    const nodesById = new Map(pipeline.nodes.map((n) => [n.id, n]));
-    let dirty = false;
+function succeed(node) {
+  node.completedTurn = node.candidateTurn;
+  transition(node, "succeeded");
+}
 
-    // 1. Reconcile running nodes against actual worker terminal states
+function savePipeline(file, pipeline) {
+  for (const n of pipeline.nodes) {
+    n.quality = {
+      status: n.state, verifyStatus: n.state === "verifying" ? "running" : n.lastVerify?.status ?? null,
+      nextAction: n.nextAction ?? null, queueReason: n.queueReason ?? null,
+      verifyRevisions: n.verifyRevisions ?? 0, maxRevisions: n.maxRevisions ?? 0,
+      reviewOf: n.reviewOf ?? null, reviewerId: n.reviewerId ?? null, lastVerdict: n.lastVerdict ?? null,
+      reviewRounds: n.reviewRounds ?? 0, maxReviewRounds: n.maxReviewRounds ?? 0,
+      reviewRevisions: n.reviewRevisions ?? 0, errorCode: n.errorCode ?? null,
+    };
+  }
+  const { overall, counts } = summarizePipelineStatus(pipeline);
+  pipeline.status = overall;
+  pipeline.counts = counts;
+  pipeline.updatedAt = nowIso();
+  writeJsonAtomic(file, pipeline);
+}
+
+function propagate({ pipeline, byId }) {
+  let changed;
+  do {
+    changed = false;
     for (const node of pipeline.nodes) {
-      if (node.state !== "running") continue;
-      const w = workersByName.get(node.workerName);
-      if (!w) continue;
-      if (node.turn && w.turnCount && w.turnCount < node.turn) continue;
-
-      if (w.status === "waiting") {
-        node.state = "succeeded";
-        node.finishedAt = w.finishedAt || nowIso();
-        node.completedTurn = w.turnCount || node.turn || 1;
-        node.error = null;
-        dirty = true;
-      } else if (w.status === "failed" || w.status === "killed") {
-        node.state = w.status === "killed" ? "cancelled" : "failed";
-        node.finishedAt = w.finishedAt || nowIso();
-        node.error = w.error || `Worker ${w.status}`;
-        dirty = true;
-      }
-    }
-
-    // 2. Propagate blocked state and promote satisfied pending nodes to ready
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const node of pipeline.nodes) {
-        if (node.state !== "pending") continue;
-        const deps = node.dependsOn || [];
-        const failedDeps = deps.filter((d) => {
-          const st = nodesById.get(d)?.state;
-          return st === "failed" || st === "blocked" || st === "cancelled";
-        });
-        if (failedDeps.length > 0) {
-          node.state = "blocked";
-          node.error = `Blocked by upstream node(s): ${failedDeps.join(", ")}`;
-          node.finishedAt = nowIso();
+      if (node.state === "awaiting_review") {
+        const critic = byId.get(node.reviewerId);
+        if (UNSUCCESSFUL.has(critic.state)) {
+          fail(node, critic.errorCode || "REVIEW_FAILED", `Review by ${critic.id} ${critic.state}. ${critic.error || ""}`);
           changed = true;
-          dirty = true;
-          continue;
-        }
-        const allDone = deps.every((d) => nodesById.get(d)?.state === "succeeded");
-        if (allDone) {
-          node.state = "ready";
-          changed = true;
-          dirty = true;
         }
       }
+      if (node.state !== "pending") continue;
+      const deps = node.dependsOn.map(id => byId.get(id));
+      const bad = deps.filter(d => UNSUCCESSFUL.has(d.state));
+      if (bad.length) {
+        fail(node, "UPSTREAM_FAILED", `Blocked by upstream node(s): ${bad.map(d => d.id).join(", ")}`, "blocked");
+        changed = true;
+      } else if (deps.every(d => d.id === node.reviewOf ? d.state === "awaiting_review" : d.state === "succeeded")) {
+        transition(node, "ready");
+        changed = true;
+      }
     }
+  } while (changed);
+}
 
-    // 3. Dispatch ready nodes within global concurrency budget
+function turnPath(ctx, node, suffix, turn = node.turn) {
+  return path.join(workerDir(ctx.dataDir, ctx.swarmId, node.workerName), `turn-${turn}.${suffix}.json`);
+}
+
+function matchesExecution(ctx, node, record, turn = node.turn) {
+  const ref = record?.pipelineRef;
+  return record && (record.turnCount ?? record.turn) === turn &&
+    (!node.dispatchId || (record.dispatchId ?? ref?.dispatchId) === node.dispatchId) &&
+    (!node.reservationId || record.reservationId === node.reservationId) &&
+    (!ref || (ref.pipelineId === ctx.pipeline.pipelineId && ref.nodeId === node.id));
+}
+
+// Verdict text must come from the immutable object, never a board preview or
+// the worker's latest report. Bind both the handoff and the runner receipt.
+function readPinnedReport(ctx, node) {
+  const handoff = readJsonSafe(turnPath(ctx, node, "handoff"));
+  const expected = `report-${node.workerName}-t${node.turn}`;
+  if (!handoff || handoff.artifactId !== expected || handoff.outcome !== "succeeded" ||
+      !/^[0-9a-f]{64}$/.test(handoff.sha256) || (node.reportArtifactId && node.reportArtifactId !== expected) ||
+      (node.reportSha256 && node.reportSha256 !== handoff.sha256)) {
+    throw new Error(`Missing or inconsistent handoff for ${expected}.`);
+  }
+  if (node.reviewOf) {
+    const candidate = node.reviewInput;
+    const pinned = candidate && Array.isArray(handoff.inputs) && handoff.inputs.some(input =>
+      input?.swarmId === ctx.swarmId && input.artifactId === candidate.artifactId && input.sha256 === candidate.sha256
+    );
+    if (!pinned) throw new Error(`Critic handoff ${expected} does not include the pinned author report.`);
+  }
+  const bytes = fs.readFileSync(path.join(swarmDir(ctx.dataDir, ctx.swarmId), "artifacts", "objects", handoff.sha256));
+  if (!bytes.length || bytes.length !== handoff.bytes || sha256Buffer(bytes) !== handoff.sha256) {
+    throw new Error(`Invalid report bytes for ${expected}.`);
+  }
+  node.reportArtifactId = expected;
+  node.reportSha256 = handoff.sha256;
+  return bytes.toString("utf8");
+}
+
+// Persist delivery together with acceptance. If the publisher exits after the
+// append, the board deduplicates the same event on the next reconciliation.
+function acceptCandidate(ctx, node, report) {
+  succeed(node);
+  node.pendingReport = {
+    from: node.workerName, to: "coordinator", kind: "report", turn: node.completedTurn,
+    eventId: `${ctx.pipeline.pipelineId}:${node.id}:t${node.completedTurn}:accepted`,
+    body: `[Turn ${node.completedTurn} accepted] ${report.slice(0, 700)}`,
+    handoff: {
+      artifactId: node.reportArtifactId, sha256: node.reportSha256,
+      path: path.join(swarmDir(ctx.dataDir, ctx.swarmId), "artifacts", "objects", node.reportSha256),
+      bytes: Buffer.byteLength(report), truncated: report.length > 700,
+    },
+  };
+}
+
+function publishAcceptedReports(ctx) {
+  for (const node of ctx.pipeline.nodes) {
+    if (!node.pendingReport || node.state !== "succeeded") continue;
+    try {
+      appendBoardPost(ctx.dataDir, ctx.swarmId, node.pendingReport);
+      delete node.pendingReport;
+    } catch (err) {
+      if (!retryReason(err)) console.error(`Cannot publish ${node.pendingReport.eventId}: ${err.message}`);
+    }
+  }
+}
+
+function applyReview(ctx, critic, report) {
+  const author = ctx.byId.get(critic.reviewOf);
+  if (!critic.reviewInput || author.state !== "awaiting_review" || author.candidateTurn !== critic.reviewInput.turn ||
+      author.reportSha256 !== critic.reviewInput.sha256) {
+    return fail(critic, "REVIEW_MISMATCH", "Review does not match the pending author candidate.");
+  }
+  const { valid, verdict, reason } = parseWorkerVerdict(report);
+  function recordVerdict() {
+    author.reviewRounds = ++critic.reviewRounds;
+    author.lastVerdict = critic.lastVerdict = verdict;
+    author.lastCriticTurn = critic.turn;
+    author.lastCriticArtifactId = critic.reportArtifactId;
+  }
+  if (valid && verdict === "PASS") {
+    const authorReport = readPinnedReport(ctx, author);
+    const dir = workerDir(ctx.dataDir, ctx.swarmId, author.workerName);
+    // Keep manual reservation changes out of the check-to-commit window.
+    return withFileLock(path.join(dir, ".meta.lock"), () => {
+      const meta = readJsonSafe(path.join(dir, "meta.json"));
+      if (!meta || meta.status !== "waiting" || meta.cancelRequested || meta.turnCount !== author.candidateTurn ||
+          !author.reservationId || meta.reservationId !== author.reservationId || !matchesExecution(ctx, author, meta)) {
+        return fail(critic, "REVIEW_MISMATCH", `Author @${author.workerName} no longer owns the reviewed waiting turn.`);
+      }
+      recordVerdict();
+      acceptCandidate(ctx, author, authorReport);
+      acceptCandidate(ctx, critic, report);
+      savePipeline(ctx.file, ctx.pipeline);
+    });
+  }
+  recordVerdict();
+  if (!valid) return fail(critic, "INVALID_VERDICT", reason || "Missing critic verdict.");
+  if (critic.reviewRounds >= critic.maxReviewRounds) {
+    fail(critic, "REVIEW_EXHAUSTED", "Critic requested revision on the final review round.");
+  } else {
+    author.candidateTurn = null;
+    author.nextAction = "review_revise";
+    transition(author, "ready", author.nextAction);
+    critic.candidateTurn = null;
+    critic.nextAction = "review_again";
+    transition(critic, "pending", critic.nextAction);
+  }
+}
+
+function checkVerification(ctx, node, result) {
+  const verify = readJsonSafe(turnPath(ctx, node, "verify"));
+  if (verify && (verify.turn !== node.turn || (node.reservationId && verify.reservationId !== node.reservationId) ||
+      (verify.pipelineId && verify.pipelineId !== ctx.pipeline.pipelineId) || (verify.nodeId && verify.nodeId !== node.id) ||
+      (result.verifyStatus && result.verifyStatus !== verify.status))) {
+    fail(node, "VERIFY_MISMATCH", "Verification does not match the dispatched turn.");
+    return false;
+  }
+  const status = result.verifyStatus ?? verify?.status;
+  node.lastVerify = {
+    turn: node.turn, status: status ?? "missing", exitCode: verify?.exitCode ?? result.verifyExitCode ?? null,
+    stdoutArtifactId: verify?.stdoutArtifactId ?? null, stderrArtifactId: verify?.stderrArtifactId ?? null,
+    durationMs: verify?.durationMs ?? null, errorPreview: verify?.errorPreview ?? null,
+  };
+  if (status === "passed") return true;
+  if (status === "failed" || status === "timed_out") {
+    if (node.verifyRevisions < node.maxRevisions) {
+      node.nextAction = "verify_revise";
+      transition(node, "ready", node.nextAction);
+    } else {
+      fail(node, "VERIFY_EXHAUSTED", `Verification ${status} after ${node.verifyRevisions} revision(s).`);
+    }
+  } else if (status === "cancelled") {
+    fail(node, "VERIFY_CANCELLED", "Verification cancelled.", "cancelled");
+  } else {
+    fail(node, "VERIFY_ERROR", verify?.errorPreview || `Verification ${status || "result missing"}.`);
+  }
+  return false;
+}
+
+function reconcileExecution(ctx, node) {
+  const resultFile = turnPath(ctx, node, "result");
+  let receipt = readJsonSafe(resultFile);
+  const meta = reconcileWorker(ctx.dataDir, ctx.swarmId, node.workerName);
+  const same = matchesExecution(ctx, node, meta);
+  // A runner may publish between the first read and the metadata snapshot.
+  if (!receipt && fs.existsSync(resultFile)) {
+    receipt = readJsonSafe(resultFile);
+    if (!receipt) return fail(node, "EXECUTION_MISMATCH", `Unreadable result for turn ${node.turn}.`);
+  }
+  if (receipt && !matchesExecution(ctx, node, receipt)) {
+    return fail(node, "EXECUTION_MISMATCH", `Invalid result for turn ${node.turn}.`);
+  }
+  if (!receipt && !same) {
+    return fail(node, meta ? "EXECUTION_MISMATCH" : "WORKER_LOST", `No matching execution for turn ${node.turn}.`);
+  }
+  // A receipt is written before the reservation is released. Do not resume a
+  // still-running worker or release a slot until cancellation has drained.
+  if (same && ACTIVE_WORKER.has(meta.status)) {
+    if (meta.verifyStatus === "running") transition(node, "verifying");
+    return;
+  }
+  if (same && (meta.status === "killed" || meta.cancelRequested)) {
+    return fail(node, "WORKER_CANCELLED", "Worker cancelled.", "cancelled");
+  }
+  if (ctx.pipeline.cancelRequested) return transition(node, "cancelled");
+  const outcome = receipt ? receipt.outcome : meta.status === "waiting" ? "succeeded" : meta.status;
+  if (outcome !== "succeeded") {
+    const cancelled = outcome === "killed" || outcome === "cancelled";
+    return fail(node, cancelled ? "WORKER_CANCELLED" : "WORKER_FAILED",
+      (same && meta.error) || `Worker ${outcome}.`, cancelled ? "cancelled" : "failed");
+  }
+  const result = receipt || meta;
+  if (same && meta.workspace) node.workspace = meta.workspace;
+  node.reportArtifactId = result.reportArtifactId || null;
+  node.reportSha256 = result.reportSha256 || null;
+  if (node.verifyCmd) {
+    transition(node, "verifying");
+    if (!checkVerification(ctx, node, result)) return;
+  }
+  node.candidateTurn = node.turn;
+  if (node.reviewOf || node.reviewerId || node.verdictRequired || node.verifyCmd) {
+    const report = readPinnedReport(ctx, node);
+    if (node.reviewOf) return applyReview(ctx, node, report);
+    if (node.verdictRequired) {
+      const parsed = parseWorkerVerdict(report);
+      node.lastVerdict = parsed.verdict;
+      if (!parsed.valid) return fail(node, "INVALID_VERDICT", parsed.reason);
+      if (parsed.verdict !== "PASS") return fail(node, "REVIEW_EXHAUSTED", "Verdict requests revision.");
+    }
+    if (node.reviewerId) return transition(node, "awaiting_review");
+    acceptCandidate(ctx, node, report);
+    return savePipeline(ctx.file, ctx.pipeline);
+  }
+  succeed(node);
+}
+
+function dispatchOptions(ctx, node) {
+  const { swarmId, pipeline, byId } = ctx;
+  const fromWorkers = [...(node.fromWorkers || [])];
+  const attachArtifacts = [...(node.attachArtifacts || [])];
+  let cwd = node.cwd;
+  let message = node.brief;
+  for (const id of node.dependsOn) {
+    const dep = byId.get(id);
+    if (id === node.reviewOf) {
+      node.reviewInput = { name: dep.workerName, turn: dep.candidateTurn, artifactId: dep.reportArtifactId, sha256: dep.reportSha256 };
+      fromWorkers.unshift({ swarmId, name: dep.workerName, turn: dep.candidateTurn });
+      const workspace = dep.workspace;
+      const git = readJsonSafe(turnPath(ctx, dep, "git"));
+      if (workspace?.actualCwd && workspace.provider !== "codex") cwd = workspace.actualCwd;
+      message += `\n\nReview @${dep.workerName} turn ${dep.candidateTurn} (round ${node.reviewRounds + 1}/${node.maxReviewRounds}).` +
+        ` Read the pinned report and independently verify the author's work. Recheck prior findings and regressions.`;
+      if (workspace?.actualCwd) message += `\nAuthor checkout: ${workspace.actualCwd}`;
+      if (workspace?.baseCommit) message += `\nBase commit: ${workspace.baseCommit}`;
+      if (git?.headCommit) message += `\nHead commit: ${git.headCommit}`;
+    } else if (node.inheritReports !== false) {
+      fromWorkers.push({ swarmId, name: dep.workerName, turn: dep.completedTurn || dep.turn || 1 });
+    }
+  }
+  if (node.nextAction === "verify_revise") {
+    const v = node.lastVerify;
+    attachArtifacts.push(...[v.stdoutArtifactId, v.stderrArtifactId].filter(Boolean));
+    message += `\n\nVerification ${v.status} on turn ${v.turn} (exit ${v.exitCode ?? "unknown"}).` +
+      ` Read the attached logs, repair the root cause and preserve the acceptance criteria.\nCommand: ${JSON.stringify(node.verifyCmd)}`;
+  } else if (node.nextAction === "review_revise") {
+    const critic = byId.get(node.reviewerId);
+    fromWorkers.unshift({ swarmId, name: critic.workerName, turn: node.lastCriticTurn });
+    message += `\n\nRead the full critique by @${critic.workerName} turn ${node.lastCriticTurn}. Address each finding and provide verification evidence.`;
+  }
+  const { role, sliceTarget, mode, sandbox, worktree, worktreeStrategy, model, reasoningEffort, profile,
+    addDirs, reviewTarget, skipGitRepoCheck, preset, qualityProfile, isolatedContext, verdictRequired,
+    verifyCmd, verifyTimeoutSec, maxRevisions, dispatchId } = node;
+  return {
+    swarmId, name: node.workerName, role, sliceTarget, cwd, mode, sandbox, worktree, worktreeStrategy,
+    model, reasoningEffort, profile, addDirs, reviewTarget, skipGitRepoCheck, preset, qualityProfile,
+    isolatedContext, verdictRequired, verifyCmd, verifyTimeoutSec, maxRevisions, fromWorkers, attachArtifacts,
+    gatedCandidate: Boolean(verifyCmd || node.reviewerId || node.reviewOf || node.verdictRequired),
+    expectedTurn: node.expectedTurn,
+    dispatchId, pipelineRef: { pipelineId: pipeline.pipelineId, nodeId: node.id, attempt: (node.attempt || 0) + 1, dispatchId },
+    ...(node.nextAction === "spawn" ? { brief: message } : { message }),
+  };
+}
+
+function bindDispatch(ctx, node, worker) {
+  if (!matchesExecution(ctx, node, worker, node.expectedTurn)) {
+    return fail(node, "EXECUTION_MISMATCH", "Reservation does not match dispatch intent.");
+  }
+  node.turn = node.expectedTurn;
+  node.expectedTurn = null;
+  node.reservationId = worker.reservationId ?? null;
+  node.workspace = worker.workspace || readJsonSafe(turnPath(ctx, node, "spec"))?.workspace || node.workspace;
+  node.attempt = (node.attempt || 0) + 1;
+  if (node.nextAction === "verify_revise") node.verifyRevisions++;
+  if (node.nextAction === "review_revise") {
+    node.reviewRevisions++;
+    ctx.byId.get(node.reviewerId).reviewRevisions = node.reviewRevisions;
+  }
+  node.startedAt = worker.startedAt || nowIso();
+  ctx.pipeline.lastDispatchedAt = nowIso();
+  node.reportArtifactId = null;
+  node.reportSha256 = null;
+  transition(node, "running", node.nextAction);
+  node.nextAction = null;
+  if (worker.status === "failed" || worker.status === "killed") {
+    fail(node, "LAUNCH_FAILED", worker.error || worker.status, worker.status === "killed" ? "cancelled" : "failed");
+  }
+}
+
+// The pipeline lock serializes a dispatch with recovery and cancellation. A dead
+// owner may leave an intent with or without a corresponding reservation.
+function recoverDispatch(ctx, node, retry = false) {
+  const meta = readJsonSafe(path.join(workerDir(ctx.dataDir, ctx.swarmId, node.workerName), "meta.json"));
+  const expected = node.expectedTurn ?? node.turn ?? 1;
+  node.expectedTurn = expected;
+  const record = matchesExecution(ctx, node, meta, expected) ? meta : readJsonSafe(turnPath(ctx, node, "result", expected));
+  if (matchesExecution(ctx, node, record, expected)) {
+    bindDispatch(ctx, node, record);
+  } else if (!retry && (record || meta?.turnCount >= expected)) {
+    fail(node, "EXECUTION_MISMATCH", "Worker no longer matches the interrupted dispatch.");
+  } else {
+    clearIntent(node);
+    transition(node, "ready", "unreserved");
+  }
+}
+
+function clearIntent(node) {
+  // Keep the previous completed execution's identity until an intent replaces
+  // it. A capacity miss has no reservation and cannot pin the next turn.
+  if (node.expectedTurn == null) return;
+  node.expectedTurn = null;
+  node.dispatchId = null;
+  node.reservationId = null;
+}
+
+function retryReason(err) {
+  const message = err?.message || String(err);
+  if (err?.code === "CAPACITY_EXHAUSTED" || /Concurrency cap exceeded/.test(message)) return "global_capacity";
+  if (err?.code === "LOCK_TIMEOUT" || /Timed out acquiring lock/.test(message)) return "lock_timeout";
+  return null;
+}
+
+function dispatch(ctx, node) {
+  const { dataDir, swarmId } = ctx;
+  const previous = readJsonSafe(path.join(workerDir(dataDir, swarmId, node.workerName), "meta.json"));
+  node.nextAction ||= "spawn";
+  if (node.nextAction === "retry") {
+    node.nextAction = previous?.status === "waiting" ? "resume" : "spawn";
+  }
+  if (node.nextAction !== "spawn" && (!previous || previous.turnCount !== node.turn ||
+      previous.pipelineRef?.pipelineId !== ctx.pipeline.pipelineId || previous.pipelineRef?.nodeId !== node.id)) {
+    return fail(node, "EXECUTION_MISMATCH", "Worker advanced outside this pipeline. Cannot resume the pinned turn.");
+  }
+  node.dispatchId = crypto.randomUUID();
+  node.reservationId = null;
+  node.expectedTurn = previous ? (previous.turnCount || 1) + 1 : 1;
+  const options = dispatchOptions(ctx, node);
+  transition(node, "dispatching", node.nextAction);
+  savePipeline(ctx.file, ctx.pipeline);
+  let worker;
+  try {
+    worker = node.nextAction === "spawn" ? spawnWorkers(dataDir, options).workers[0] : sendToWorker(dataDir, options).worker;
+  } catch (err) {
+    const reason = retryReason(err);
+    if (reason) {
+      recoverDispatch(ctx, node, true);
+      if (node.state === "ready") {
+        node.queueReason = reason;
+        return reason;
+      }
+    } else {
+      fail(node, "DISPATCH_FAILED", err.message || String(err));
+    }
+    return;
+  }
+  bindDispatch(ctx, node, worker);
+}
+
+export function tickPipeline(dataDir, swarmId, pipelineId) {
+  try {
+    return advanceWithRetry(dataDir, swarmId, pipelineId, Infinity);
+  } catch (err) {
+    if (retryReason(err) !== "lock_timeout") throw err;
+    return getPipeline(dataDir, swarmId, pipelineId);
+  }
+}
+
+function advanceWithRetry(dataDir, swarmId, pipelineId, dispatchLimit, { retryPipelineLock = false } = {}) {
+  const maxRetries = 2;
+  for (let retry = 0; ; retry++) {
+    try {
+      const result = advancePipeline(dataDir, swarmId, pipelineId, dispatchLimit);
+      if (!result?.hadLockTimeout || retry >= maxRetries) return result?.pipeline ?? null;
+    } catch (err) {
+      if (!retryPipelineLock || retry >= maxRetries || retryReason(err) !== "lock_timeout") throw err;
+    }
+    // Retry outside the pipeline lock so another runner can serve the wake.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (retry + 1) + Math.random() * 25);
+  }
+}
+
+function occupiesSlot(ctx, node) {
+  if (OCCUPIED.has(node.state)) return true;
+  // Older snapshots can already show cancelled while the worker is draining.
+  if (node.state !== "cancelled" || !node.turn) return false;
+  const meta = reconcileWorker(ctx.dataDir, ctx.swarmId, node.workerName, { mutate: false });
+  return matchesExecution(ctx, node, meta) && ACTIVE_WORKER.has(meta.status);
+}
+
+function needsTick(pipeline) {
+  return pipeline.status === "running" || pipeline.nodes?.some(n => n.pendingReport);
+}
+
+function advancePipeline(dataDir, swarmId, pipelineId, dispatchLimit) {
+  const file = pipelinePath(dataDir, swarmId, pipelineId);
+  if (!fs.existsSync(file)) return null;
+  const dir = pipelinesDir(dataDir, swarmId);
+  const lock = path.join(dir, `.${pipelineId}.lock`);
+  // One marker per pipeline prevents a sibling lock holder consuming our wake.
+  const wake = path.join(dir, ".wake", pipelineId);
+  function requestWake() {
+    fs.mkdirSync(path.dirname(wake), { recursive: true });
+    fs.writeFileSync(wake, "");
+  }
+  function advance() {
+    const pipeline = getPipeline(dataDir, swarmId, pipelineId);
+    const before = JSON.stringify(pipeline);
+    const byId = new Map(pipeline.nodes.map(n => [n.id, n]));
+    const ctx = { dataDir, swarmId, file, pipeline, byId };
+    for (const node of pipeline.nodes) {
+      if (node.state === "dispatching") recoverDispatch(ctx, node);
+      if (node.state !== "running" && node.state !== "verifying") continue;
+      try {
+        reconcileExecution(ctx, node);
+      } catch (err) {
+        // A failed acceptance commit must abort the entire in-memory change,
+        // never allow an author to remain successful while its critic fails.
+        if (node.state === "succeeded") throw err;
+        if (retryReason(err) === "lock_timeout") requestWake();
+        else fail(node, "HANDOFF_INTEGRITY_ERROR", err.message);
+      }
+    }
+    publishAcceptedReports(ctx);
+    propagate(ctx);
+    let occupied = pipeline.nodes.filter(n => occupiesSlot(ctx, n)).length;
+    const limit = pipeline.maxParallel ?? DEFAULT_MAX_CONCURRENT;
+    let deferred = null;
     for (const node of pipeline.nodes) {
       if (node.state !== "ready") continue;
-
-      // Build lossless upstream fromWorkers automatically when inheritReports !== false
-      const autoFromWorkers = [];
-      if (node.inheritReports !== false && Array.isArray(node.dependsOn)) {
-        for (const depId of node.dependsOn) {
-          const dep = nodesById.get(depId);
-          if (dep) {
-            autoFromWorkers.push({
-              swarmId,
-              name: dep.workerName,
-              turn: dep.completedTurn || dep.turn || 1,
-            });
-          }
-        }
+      clearIntent(node);
+      if (occupied >= limit || deferred) {
+        node.queueReason = deferred || "max_parallel";
+        continue;
       }
-      const combinedFromWorkers = [
-        ...autoFromWorkers,
-        ...(Array.isArray(node.fromWorkers) ? node.fromWorkers : []),
-      ];
-
-      try {
-        const res = spawnWorkers(dataDir, {
-          swarmId,
-          name: node.workerName,
-          role: node.role,
-          brief: node.brief,
-          cwd: node.cwd,
-          mode: node.mode || "exec",
-          sandbox: node.sandbox || "read-only",
-          worktree: Boolean(node.worktree),
-          worktreeStrategy: node.worktreeStrategy,
-          model: node.model,
-          reasoningEffort: node.reasoningEffort,
-          profile: node.profile,
-          addDirs: node.addDirs,
-          fromWorkers: combinedFromWorkers,
-          attachArtifacts: node.attachArtifacts,
-          pipelineRef: { pipelineId: pipeline.pipelineId, nodeId: node.id, attempt: (node.attempt || 0) + 1 },
-        });
-        const w = res.workers[0];
-        node.state = "running";
-        node.attempt = (node.attempt || 0) + 1;
-        node.turn = w.turnCount || 1;
-        node.startedAt = w.startedAt || nowIso();
-        node.error = null;
-        dirty = true;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes("Concurrency cap exceeded")) {
-          // Leave as 'ready' — will dispatch automatically once a slot frees up!
-          break;
-        }
-        node.state = "failed";
-        node.finishedAt = nowIso();
-        node.error = msg;
-        dirty = true;
+      if (dispatchLimit <= 0) {
+        node.queueReason = null;
+        continue;
+      }
+      // Avoid paying the same lock timeout for every member of a large batch.
+      deferred = dispatch(ctx, node);
+      if (OCCUPIED.has(node.state)) {
+        occupied++;
+        dispatchLimit--;
       }
     }
-
-    const summary = summarizePipelineStatus(pipeline);
-    pipeline.status = summary.overall;
-    pipeline.counts = summary.counts;
-    pipeline.updatedAt = nowIso();
-
-    if (dirty || !pipeline.counts) {
-      writeJsonAtomic(pFile, pipeline);
+    // In particular, a synchronous spawn failure must block descendants now.
+    propagate(ctx);
+    const { overall, counts } = summarizePipelineStatus(pipeline);
+    if (pipeline.status !== overall || JSON.stringify(pipeline.counts) !== JSON.stringify(counts) || before !== JSON.stringify(pipeline)) {
+      savePipeline(file, pipeline);
     }
-    return pipeline;
-  });
+    return { pipeline, hadLockTimeout: deferred === "lock_timeout" };
+  }
+  try {
+    return withFileLock(lock, () => {
+      // This pass already serves any previously requested wake.
+      if (fs.existsSync(wake)) fs.unlinkSync(wake);
+      let updated = advance();
+      for (let pass = 0; pass < 3 && !updated.hadLockTimeout && fs.existsSync(wake); pass++) {
+        // Consume before rereading so a concurrent arrival can mark again.
+        fs.unlinkSync(wake);
+        dispatchLimit = Infinity;
+        updated = advance();
+      }
+      // Never consume our own retry inside the same lock acquisition.
+      if (updated.hadLockTimeout) requestWake();
+      return updated;
+    });
+  } catch (err) {
+    if (retryReason(err) === "lock_timeout") requestWake();
+    throw err;
+  }
 }
 
 export function tickSwarmPipelines(dataDir, swarmId) {
-  const all = listPipelines(dataDir, swarmId);
-  const results = [];
-  for (const p of all) {
-    if (p.status === "completed" || p.status === "cancelled") {
-      results.push(p);
-      continue;
-    }
-    const updated = tickPipeline(dataDir, swarmId, p.pipelineId);
-    if (updated) results.push(updated);
-  }
-  return results;
+  return listPipelines(dataDir, swarmId).map(p => needsTick(p)
+    ? tickPipeline(dataDir, swarmId, p.pipelineId) : p).filter(Boolean);
 }
 
-export function createPipeline(dataDir, { swarmId, name, nodes, title, goal, cwd }) {
-  validateDag(nodes);
+export function tickAllSwarmPipelines(dataDir, { preferredSwarmId = null } = {}) {
+  const root = path.join(dataDir, "swarms");
+  if (!fs.existsSync(root)) return [];
+  const groups = [];
+  for (const id of fs.readdirSync(root)) {
+    const running = listPipelines(dataDir, id).filter(needsTick);
+    if (running.length) groups.push({ id, running, last: running.map(p => p.lastDispatchedAt || "").sort().at(-1) });
+  }
+  // The last dispatch is a durable round-robin cursor across runner processes.
+  // Reconcile the completing swarm first, but don't let it recapture every
+  // released slot while an older queue exists in another swarm.
+  groups.sort((a, b) => a.last.localeCompare(b.last) || Number(b.id === preferredSwarmId) - Number(a.id === preferredSwarmId));
+  const results = new Map();
+  function tick(id, pipe, limit) {
+    try {
+      const updated = advanceWithRetry(dataDir, id, pipe.pipelineId, limit, { retryPipelineLock: true });
+      if (updated) results.set(`${id}/${pipe.pipelineId}`, updated);
+      return updated;
+    } catch (err) {
+      // One busy or damaged pipeline must not suppress unrelated wakeups.
+      if (!retryReason(err)) console.error(`Cannot tick ${id}/${pipe.pipelineId}: ${err.message}`);
+    }
+  }
+  if (preferredSwarmId && groups[0]?.id !== preferredSwarmId) {
+    const preferred = groups.find(g => g.id === preferredSwarmId);
+    for (const p of preferred?.running || []) tick(preferredSwarmId, p, 0);
+  }
+  let queue = [];
+  for (const g of groups) {
+    g.running.sort((a, b) => (a.lastDispatchedAt || "").localeCompare(b.lastDispatchedAt || ""));
+  }
+  for (let i = 0; groups.some(g => i < g.running.length); i++) {
+    for (const g of groups) {
+      if (g.running[i]) queue.push({ id: g.id, pipe: g.running[i] });
+    }
+  }
+  while (queue.length) {
+    const next = [];
+    for (const { id, pipe } of queue) {
+      const updated = tick(id, pipe, queue.length === 1 ? Infinity : 1);
+      if (queue.length > 1 && updated?.counts.ready && updated.nodes.some(n => n.state === "ready" && !n.queueReason)) {
+        next.push({ id, pipe: updated });
+      }
+    }
+    queue = next;
+  }
+  return [...results.values()];
+}
+
+export function createPipeline(dataDir, { swarmId, name, nodes, fanOut, reduce, title, goal, cwd, contextId, maxParallel }) {
+  // Validate all explicit inputs before resolveSwarm can auto-create a swarm.
+  if (maxParallel != null) integer(maxParallel, "maxParallel", 1, DEFAULT_MAX_CONCURRENT);
+  const normalized = normalizeDag(fanOut !== undefined || reduce !== undefined
+    ? expandFanOutReduce({ nodes, fanOut, reduce }) : nodes);
+  const globalTier = getQuotaTierConfig(dataDir);
   const swarm = resolveSwarm(dataDir, swarmId, {
-    title: title || name || "Codex Pipeline",
-    goal: goal || "",
-    cwd: cwd || process.cwd(),
-  });
-
-  const pipelineId = makePipelineId();
-  const normalizedNodes = nodes.map((n) => ({
-    id: n.id,
-    workerName: n.name || n.id,
-    role: n.role || null,
-    brief: String(n.brief).trim(),
-    dependsOn: Array.isArray(n.dependsOn) ? [...new Set(n.dependsOn)] : [],
-    inheritReports: n.inheritReports !== false,
-    fromWorkers: Array.isArray(n.fromWorkers) ? n.fromWorkers : [],
-    attachArtifacts: Array.isArray(n.attachArtifacts) ? n.attachArtifacts : [],
-    cwd: n.cwd || null,
-    mode: n.mode || "exec",
-    sandbox: n.sandbox || "read-only",
-    worktree: Boolean(n.worktree),
-    worktreeStrategy: n.worktreeStrategy || (n.worktree ? "managed" : null),
-    model: n.model || null,
-    reasoningEffort: n.reasoningEffort || null,
-    profile: n.profile || null,
-    addDirs: Array.isArray(n.addDirs) ? n.addDirs : [],
-    state: "pending",
-    attempt: 0,
-    turn: null,
-    completedTurn: null,
-    startedAt: null,
-    finishedAt: null,
-    error: null,
-  }));
-
+    title: title || name || "Codex Pipeline", goal: goal || "", cwd: cwd || process.cwd(), contextId,
+  }, { contextId });
+  // An unpinned unlimited swarm keeps the original 1 revision / 2 reviews.
+  const swarmTier = swarm.quotaTier == null ? null : QUOTA_TIERS[normalizeQuotaTier(swarm.quotaTier)];
+  const tier = swarmTier ?? (globalTier.id === "unlimited" ? null : globalTier);
+  const parallel = maxParallel ?? (tier
+    ? Math.min(swarmTier?.maxConcurrent ?? DEFAULT_MAX_CONCURRENT, getMaxConcurrent(dataDir, globalTier))
+    : DEFAULT_MAX_CONCURRENT);
+  for (const node of normalized) {
+    node.maxRevisions ??= node.verifyCmd ? (tier?.defaultMaxRevisions ?? 1) : 0;
+    node.maxReviewRounds ??= node.reviewOf || node.reviewerId ? (tier?.defaultMaxReviewRounds ?? 2) : 0;
+  }
+  const pipelineId = `pipe-${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`;
   const pipeline = {
-    schemaVersion: 1,
-    pipelineId,
-    swarmId: swarm.swarmId,
-    name: (name || pipelineId).trim(),
-    status: "running",
-    createdAt: nowIso(),
-    updatedAt: nowIso(),
-    nodes: normalizedNodes,
+    schemaVersion: 2, pipelineId, swarmId: swarm.swarmId, name: (name || pipelineId).trim(),
+    createdAt: nowIso(), maxParallel: parallel, nodes: normalized,
   };
-
-  fs.mkdirSync(pipelinesDir(dataDir, swarm.swarmId), { recursive: true });
-  writeJsonAtomic(pipelinePath(dataDir, swarm.swarmId, pipelineId), pipeline);
-  appendBoardPost(dataDir, swarm.swarmId, {
-    from: "coordinator",
-    to: "all",
-    kind: "system",
-    body: `Pipeline "${pipeline.name}" (${pipelineId}) created with ${normalizedNodes.length} node(s): ${normalizedNodes.map((n) => n.id).join(", ")}`,
-  });
-
+  savePipeline(pipelinePath(dataDir, swarm.swarmId, pipelineId), pipeline);
+  try {
+    appendBoardPost(dataDir, swarm.swarmId, {
+      from: "coordinator", to: "all", kind: "system",
+      body: `Pipeline "${pipeline.name}" (${pipelineId}) created with ${normalized.length} node(s): ${normalized.map(n => n.id).join(", ")}`,
+    });
+  } catch (err) {
+    if (!retryReason(err)) throw err;
+  }
   return tickPipeline(dataDir, swarm.swarmId, pipelineId);
 }
 
 export function cancelPipeline(dataDir, { swarmId, pipelineId }) {
   const swarm = resolveSwarm(dataDir, swarmId);
-  const pFile = pipelinePath(dataDir, swarm.swarmId, pipelineId);
-  const lockPath = path.join(pipelinesDir(dataDir, swarm.swarmId), `.${pipelineId}.lock`);
-  return withFileLock(lockPath, () => {
-    const pipeline = readJsonSafe(pFile);
-    if (!pipeline) throw new Error(`Pipeline "${pipelineId}" not found.`);
+  const file = pipelinePath(dataDir, swarm.swarmId, pipelineId);
+  const lock = path.join(pipelinesDir(dataDir, swarm.swarmId), `.${pipelineId}.lock`);
+  return withFileLock(lock, () => {
+    const pipeline = getPipeline(dataDir, swarm.swarmId, pipelineId);
+    pipeline.cancelRequested = true;
+    const byId = new Map(pipeline.nodes.map(n => [n.id, n]));
     for (const node of pipeline.nodes) {
-      if (node.state === "pending" || node.state === "ready") {
-        node.state = "cancelled";
-        node.finishedAt = nowIso();
-      }
+      if (node.state === "dispatching") recoverDispatch({ dataDir, swarmId: swarm.swarmId, pipeline, byId }, node);
+      if (ACTIVE.has(node.state) && !OCCUPIED.has(node.state)) transition(node, "cancelled");
     }
-    const summary = summarizePipelineStatus(pipeline);
-    pipeline.status = summary.overall;
-    pipeline.counts = summary.counts;
-    pipeline.updatedAt = nowIso();
-    writeJsonAtomic(pFile, pipeline);
+    savePipeline(file, pipeline);
     return pipeline;
   });
 }
 
 export function retryPipelineNodes(dataDir, { swarmId, pipelineId, nodeIds = [] }) {
   const swarm = resolveSwarm(dataDir, swarmId);
-  const pFile = pipelinePath(dataDir, swarm.swarmId, pipelineId);
-  const lockPath = path.join(pipelinesDir(dataDir, swarm.swarmId), `.${pipelineId}.lock`);
-
-  withFileLock(lockPath, () => {
-    const pipeline = readJsonSafe(pFile);
-    if (!pipeline) throw new Error(`Pipeline "${pipelineId}" not found.`);
-    const targetSet = Array.isArray(nodeIds) && nodeIds.length > 0 ? new Set(nodeIds) : null;
-    for (const node of pipeline.nodes) {
-      const eligible = node.state === "failed" || node.state === "blocked" || node.state === "cancelled";
-      if (!eligible) continue;
-      if (!targetSet || targetSet.has(node.id)) {
-        node.state = "pending";
-        node.error = null;
-        node.finishedAt = null;
-      }
+  const file = pipelinePath(dataDir, swarm.swarmId, pipelineId);
+  const lock = path.join(pipelinesDir(dataDir, swarm.swarmId), `.${pipelineId}.lock`);
+  withFileLock(lock, () => {
+    const pipeline = getPipeline(dataDir, swarm.swarmId, pipelineId);
+    if (pipeline.cancelRequested && pipeline.nodes.some(n => OCCUPIED.has(n.state))) {
+      throw new Error("Wait for cancellation to finish before retrying.");
     }
-    pipeline.status = "running";
-    pipeline.updatedAt = nowIso();
-    writeJsonAtomic(pFile, pipeline);
+    pipeline.cancelRequested = false;
+    const targets = new Set(nodeIds);
+    // A failed gate must reopen as one unit, along with blocked descendants.
+    for (const n of pipeline.nodes) {
+      if (!nodeIds.length && UNSUCCESSFUL.has(n.state)) targets.add(n.id);
+    }
+    let size;
+    do {
+      size = targets.size;
+      for (const n of pipeline.nodes) {
+        if (!UNSUCCESSFUL.has(n.state)) continue;
+        if (targets.has(n.reviewOf) || targets.has(n.reviewerId) ||
+            (n.state === "blocked" && n.dependsOn.some(id => targets.has(id)))) targets.add(n.id);
+      }
+    } while (targets.size !== size);
+    for (const node of pipeline.nodes) {
+      if (!targets.has(node.id) || !UNSUCCESSFUL.has(node.state)) continue;
+      transition(node, "pending", "retry");
+      Object.assign(node, {
+        nextAction: node.turn ? "retry" : "spawn", dispatchId: null, reservationId: null, expectedTurn: null,
+        candidateTurn: null, completedTurn: null, reviewRounds: 0, reviewRevisions: 0, verifyRevisions: 0,
+        lastVerify: null, lastVerdict: null, error: null, errorCode: null,
+      });
+    }
+    savePipeline(file, pipeline);
   });
-
   return tickPipeline(dataDir, swarm.swarmId, pipelineId);
 }

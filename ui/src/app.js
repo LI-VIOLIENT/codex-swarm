@@ -14,7 +14,11 @@ const state = {
   data: null,
   topView: "swarm", // "fleet" | "swarm"
   selectedSwarmId: null,
-  userPinnedSwarm: false,
+  pendingJump: null,
+  fleetFilter: "all",
+  rosterFilter: "all",
+  issuesFirst: false,
+  fleetScroll: 0,
   viewMode: "worker", // "worker" | "board" | "artifacts" | "pipelines"
   selectedWorker: null,
   selectedTurn: null,
@@ -25,9 +29,14 @@ const state = {
   showRawOutput: false,
   showRawEvents: false,
   workerDetail: null,
+  detailWasLive: false,
+  detailError: null,
   loadingDetail: false,
   autoRefresh: true,
   busyAction: false,
+  pendingTier: null,
+  selectedComposerModel: "",
+  composerModelSig: "",
   confirmKillAllUntil: 0,
   lastUpdatedText: "",
   error: null,
@@ -38,7 +47,7 @@ let stateReqSeq = 0;
 let detailReqSeq = 0;
 let artifactReqSeq = 0;
 let connectGen = 0;
-let queuedStateRefresh = false;
+let loadingDetailKey = null;
 
 function esc(str) {
   return String(str ?? "")
@@ -96,18 +105,24 @@ function fmtBytes(b) {
 function statusLabel(st) {
   if (st === "starting") return "启动中";
   if (st === "running") return "运行中";
+  if (st === "cancelling") return "停止中";
   if (st === "waiting") return "待命";
   if (st === "succeeded" || st === "completed") return "完成";
   if (st === "failed") return "失败";
   if (st === "blocked") return "阻塞";
   if (st === "ready") return "就绪";
   if (st === "pending") return "等待依赖";
+  if (st === "dispatching") return "派发中";
+  if (st === "queued") return "排队中";
+  if (st === "verifying") return "验证中";
+  if (st === "awaiting_review") return "待评审";
   if (st === "killed" || st === "cancelled") return "已停止";
   return st || "-";
 }
 
 function badgeClassForState(st) {
-  if (st === "running" || st === "starting" || st === "ready") return "b-running";
+  if (["running", "starting", "ready", "dispatching", "verifying"].includes(st)) return "b-running";
+  if (st === "awaiting_review" || st === "queued" || st === "cancelling") return "b-warn";
   if (st === "waiting" || st === "succeeded" || st === "completed") return "b-waiting";
   if (st === "failed" || st === "blocked") return "b-failed";
   return "b-neutral";
@@ -115,6 +130,16 @@ function badgeClassForState(st) {
 
 function isRunningStatus(st) {
   return st === "running" || st === "starting";
+}
+
+function workerStatus(w) {
+  // A cancellation request can precede the terminal status by several polls.
+  const stopping = w.cancelRequested || w.quality?.state === "cancelling" || w.quality?.status === "cancelling";
+  return isRunningStatus(w.status) && stopping ? "cancelling" : w.status;
+}
+
+function statusBadge(status) {
+  return `<span class="badge ${badgeClassForState(status)}">${esc(statusLabel(status))}</span>`;
 }
 
 function showToast(msg) {
@@ -261,71 +286,114 @@ async function callAppTool(name, args = {}) {
   return null;
 }
 
-function ingestState(payload, { fromHost = false } = {}) {
+function resetDetail() {
+  detailReqSeq++;
+  loadingDetailKey = null;
+  state.workerDetail = null;
+  state.detailWasLive = false;
+  state.detailError = null;
+  state.loadingDetail = false;
+}
+
+function resetSelection() {
+  resetDetail();
+  artifactReqSeq++;
+  state.loadingArtifact = false;
+  state.selectedWorker = null;
+  state.selectedTurn = null;
+  state.selectedArtifactId = null;
+  state.artifactPages = null;
+  state.activeTab = "output";
+  state.confirmKillAllUntil = 0;
+}
+
+function selectWorker(name, turn = null, tab = "output") {
+  resetDetail();
+  state.viewMode = "worker";
+  state.selectedWorker = name;
+  state.selectedTurn = turn;
+  state.activeTab = tab;
+  state.showRawEvents = false;
+}
+
+function ingestState(payload) {
   if (!payload || typeof payload !== "object") return;
   const prevSwarmId = state.data?.currentSwarm?.meta?.swarmId || null;
   state.data = payload;
   state.error = null;
   state.lastUpdatedText = fmtTime(payload.generatedAt || new Date().toISOString());
 
-  if (fromHost && payload.selectedSwarmId) {
-    state.selectedSwarmId = payload.selectedSwarmId;
-    state.userPinnedSwarm = false;
-  } else if (!state.selectedSwarmId || !payload.swarms?.some((s) => s.swarmId === state.selectedSwarmId)) {
-    state.selectedSwarmId = payload.selectedSwarmId || payload.swarms?.[0]?.swarmId || null;
-  }
-
   const nextSwarmId = payload.currentSwarm?.meta?.swarmId || null;
-  if (prevSwarmId && nextSwarmId && prevSwarmId !== nextSwarmId) {
-    state.selectedWorker = null;
-    state.selectedTurn = null;
-    state.workerDetail = null;
-    state.selectedArtifactId = null;
-    state.artifactPages = null;
-    state.confirmKillAllUntil = 0;
-  }
+  state.selectedSwarmId = nextSwarmId || payload.selectedSwarmId || payload.swarms?.[0]?.swarmId || null;
+  if (prevSwarmId !== nextSwarmId) resetSelection();
 
   const workers = payload.currentSwarm?.workers || [];
+  // Consume only after clearing the previous swarm. A missing target must never
+  // silently redirect a Fleet click to the first running worker.
+  const jump = state.pendingJump;
+  if (jump) {
+    state.pendingJump = null;
+    if (nextSwarmId !== jump.swarmId || (jump.name && !workers.some(w => w.name === jump.name))) {
+      state.topView = "fleet";
+      showToast("目标蜂群或 worker 暂不可用");
+      return;
+    }
+    state.topView = "swarm";
+    state.rosterFilter = "all";
+    if (jump.name) selectWorker(jump.name, jump.turn);
+    else state.viewMode = "pipelines";
+    return;
+  }
   if (state.viewMode === "worker") {
     if (!state.selectedWorker || !workers.some((w) => w.name === state.selectedWorker)) {
       const preferred = workers.find((w) => isRunningStatus(w.status)) || workers[0] || null;
-      state.selectedWorker = preferred ? preferred.name : null;
-      state.selectedTurn = null;
-      state.workerDetail = null;
+      selectWorker(preferred?.name ?? null);
     }
   }
 }
 
-async function loadWorkerDetail(force = false) {
+function matchesDetail(detail, swarmId, name, turn) {
+  return Boolean(detail && detail.swarm?.swarmId === swarmId && detail.worker?.name === name && detail.turn === turn);
+}
+
+async function loadWorkerDetail() {
   const swarmId = state.data?.currentSwarm?.meta?.swarmId;
   const name = state.selectedWorker;
-  const reqTurn = state.selectedTurn;
+  const worker = state.data?.currentSwarm?.workers?.find(w => w.name === name);
+  const reqTurn = state.selectedTurn ?? worker?.turnCount ?? 1;
   if (!swarmId || !name || state.topView !== "swarm" || state.viewMode !== "worker" || !state.connected || !state.canCallServer) return;
-  if (state.loadingDetail && !force) return;
+  const key = JSON.stringify([swarmId, name, reqTurn]);
+  if (loadingDetailKey === key) return;
 
   const mySeq = ++detailReqSeq;
+  loadingDetailKey = key;
   state.loadingDetail = true;
+  state.detailError = null;
+  if (!state.workerDetail) render();
   try {
     const detail = await callAppTool("app_read_worker", {
       swarmId,
       name,
-      ...(reqTurn ? { turn: reqTurn } : {}),
+      turn: reqTurn,
     });
     if (
       mySeq === detailReqSeq &&
       state.data?.currentSwarm?.meta?.swarmId === swarmId &&
       state.selectedWorker === name &&
-      state.selectedTurn === reqTurn
+      (state.selectedTurn ?? state.data.currentSwarm.workers.find(w => w.name === name)?.turnCount ?? 1) === reqTurn
     ) {
+      if (!matchesDetail(detail, swarmId, name, reqTurn)) throw new Error(`未收到 Turn ${reqTurn} 的匹配详情`);
       state.workerDetail = detail;
+      state.detailWasLive = reqTurn === worker?.turnCount && isRunningStatus(worker.status);
     }
   } catch (err) {
     if (mySeq === detailReqSeq) {
-      showToast(`读取 @${name} 失败: ${err.message}`);
+      state.detailError = `读取 @${name} T${reqTurn} 失败: ${err.message}`;
     }
   } finally {
     if (mySeq === detailReqSeq) {
       state.loadingDetail = false;
+      loadingDetailKey = null;
       render();
     }
   }
@@ -341,6 +409,7 @@ async function loadArtifact(artifactId, { append = false } = {}) {
       : 0;
 
   const mySeq = ++artifactReqSeq;
+  if (!append) state.artifactPages = null;
   state.loadingArtifact = true;
   state.selectedArtifactId = artifactId;
   render();
@@ -352,8 +421,9 @@ async function loadArtifact(artifactId, { append = false } = {}) {
       offsetBytes,
       maxBytes: 24576,
     });
-    if (mySeq !== artifactReqSeq || state.selectedArtifactId !== artifactId) return;
+    if (mySeq !== artifactReqSeq || state.selectedArtifactId !== artifactId || state.data?.currentSwarm?.meta?.swarmId !== swarmId) return;
     if (append && state.artifactPages && state.artifactPages.artifactId === artifactId) {
+      if (page.sha256 !== state.artifactPages.sha256) throw new Error("产物校验值已变化，请重新打开");
       state.artifactPages = {
         ...page,
         swarmId,
@@ -382,66 +452,74 @@ async function refreshState({ silent = false } = {}) {
   }
   if (!state.canCallServer) return;
 
+  clearTimeout(pollTimer);
   const reqSwarmId = state.selectedSwarmId;
   const mySeq = ++stateReqSeq;
   try {
     const payload = await callAppTool("app_get_state", {
       ...(reqSwarmId ? { swarmId: reqSwarmId } : {}),
     });
-    if (mySeq !== stateReqSeq) return;
-    if (state.selectedSwarmId !== reqSwarmId) {
-      queuedStateRefresh = true;
-      return;
-    }
+    if (mySeq !== stateReqSeq || state.selectedSwarmId !== reqSwarmId) return;
     ingestState(payload);
-    render();
 
     const curW = payload?.currentSwarm?.workers?.find((w) => w.name === state.selectedWorker);
     const curSwarmId = payload?.currentSwarm?.meta?.swarmId;
-    const detailMatches =
-      state.workerDetail &&
-      state.workerDetail.swarm?.swarmId === curSwarmId &&
-      state.workerDetail.worker?.name === curW?.name;
+    const turn = state.selectedTurn ?? curW?.turnCount ?? 1;
+    const historical = turn < curW?.turnCount;
+    const detailMatches = matchesDetail(state.workerDetail, curSwarmId, curW?.name, turn);
+    const previous = state.workerDetail?.worker;
+    // A pinned live turn may have ended between polls. Fetch its final snapshot
+    // once, then ignore changes to the worker's later turns.
+    const needsUpdate = historical ? state.detailWasLive : isRunningStatus(curW?.status) || previous?.status !== curW?.status;
 
     if (
       state.topView === "swarm" &&
       state.viewMode === "worker" &&
       curW &&
-      (!detailMatches ||
-        isRunningStatus(curW.status) ||
-        state.workerDetail.worker?.status !== curW.status ||
-        state.workerDetail.worker?.turnCount !== curW.turnCount)
+      (!detailMatches || !silent || needsUpdate)
     ) {
-      await loadWorkerDetail(true);
-    }
+      if (!detailMatches) state.workerDetail = null;
+      if (state.workerDetail || state.loadingDetail) render();
+      await loadWorkerDetail();
+    } else render();
   } catch (err) {
     if (mySeq === stateReqSeq) {
       state.error = err.message;
+      if (state.pendingJump) {
+        state.pendingJump = null;
+        state.selectedSwarmId = state.data?.currentSwarm?.meta?.swarmId ?? null;
+      }
       if (!silent) showToast(`刷新失败: ${err.message}`);
       render();
     }
   } finally {
-    if (queuedStateRefresh) {
-      queuedStateRefresh = false;
-      void refreshState({ silent: true });
-    } else {
-      schedulePoll();
-    }
+    if (mySeq === stateReqSeq) schedulePoll();
   }
+}
+
+function activeFleet(data) {
+  const stats = data?.fleetStats;
+  return Boolean((stats?.occupied ?? data?.globalRunningCount ?? data?.fleet?.length) ||
+    (stats?.queued ?? data?.queue?.length) || stats?.verifying || stats?.awaitingReview);
 }
 
 function schedulePoll() {
   clearTimeout(pollTimer);
-  if (!state.autoRefresh || !state.connected || !state.canCallServer) return;
-  const hasRunning = (state.data?.globalRunningCount || 0) > 0;
-  const intervalMs = hasRunning ? 2500 : 8000;
-  pollTimer = setTimeout(() => {
-    if (!document.hidden) {
-      void refreshState({ silent: true });
-    } else {
-      schedulePoll();
-    }
-  }, intervalMs);
+  if (document.hidden || !state.autoRefresh || !state.connected || !state.canCallServer) return;
+  pollTimer = setTimeout(() => void refreshState({ silent: true }), activeFleet(state.data) ? 2500 : 8000);
+}
+
+document.addEventListener("visibilitychange", () => {
+  clearTimeout(pollTimer);
+  updateCountdowns();
+  if (!document.hidden && state.autoRefresh && state.connected && state.canCallServer) void refreshState({ silent: true });
+});
+
+function canResumeWorker(w) {
+  if (!w || (state.selectedTurn && state.selectedTurn !== w.turnCount)) return false;
+  if (w.canResume === false || workerStatus(w) === "cancelling") return false;
+  // Only legacy snapshots lack an explicit decision.
+  return w.canResume === true || (w.canResume == null && w.status === "waiting" && Boolean(w.threadId));
 }
 
 async function submitComposer() {
@@ -455,6 +533,15 @@ async function submitComposer() {
     showToast("当前视图正在切换 Swarm，请稍后重试");
     return;
   }
+  // Recheck the current snapshot even for a queued Enter/click from the previous render.
+  if (state.topView !== "swarm" || !state.canCallServer) return;
+  if (state.viewMode !== "board") {
+    const worker = state.data.currentSwarm.workers?.find(w => w.name === state.selectedWorker);
+    if (state.viewMode !== "worker" || !canResumeWorker(worker)) {
+      updateComposer();
+      return;
+    }
+  }
 
   state.busyAction = true;
   updateComposer();
@@ -464,10 +551,21 @@ async function submitComposer() {
       inp.value = "";
       showToast("已发布到共享消息板");
     } else if (state.selectedWorker) {
-      await callAppTool("app_send_worker", { swarmId, name: state.selectedWorker, message: text });
+      const modelSel = document.getElementById("composer-model");
+      const chosenModel = modelSel ? modelSel.value.trim() : state.selectedComposerModel;
+      await callAppTool("app_send_worker", {
+        swarmId,
+        name: state.selectedWorker,
+        message: text,
+        ...(chosenModel ? { model: chosenModel } : {}),
+      });
       inp.value = "";
       state.selectedTurn = null;
-      showToast(`已向 @${state.selectedWorker} 发送追问（Codex resume 运行中）`);
+      showToast(
+        chosenModel
+          ? `已向 @${state.selectedWorker} 发送追问（模型: ${chosenModel}）`
+          : `已向 @${state.selectedWorker} 发送追问（Codex resume 运行中）`
+      );
     }
     await refreshState({ silent: true });
   } catch (err) {
@@ -501,21 +599,172 @@ async function handleKillWorker(workerName, all = false) {
   render();
   try {
     const res = await callAppTool("app_kill_worker", all ? { swarmId, all: true } : { swarmId, name: workerName });
-    const count = res?.killed?.length ?? 0;
-    showToast(all ? `已停止 ${count} 个运行中 worker` : `已停止 @${workerName}`);
+    const outcomes = [
+      ["已停止", res?.killed],
+      ["正在停止中", res?.cancelling],
+      ["进程校验未通过", res?.skippedUnverified],
+    ].filter(([, names]) => names?.length).map(([label, names]) =>
+      `${label} ${names.length === 1 ? `@${names[0]}` : `${names.length} 个 worker`}`
+    );
+    showToast(outcomes.join(" · ") || (all ? "没有可停止的运行中 worker" : `未确认 @${workerName} 的停止结果`));
     await refreshState({ silent: true });
   } catch (err) {
-    showToast(`停止失败: ${err.message}`);
+    showToast(!all && /unverified PID/i.test(err.message)
+      ? `进程校验未通过 @${workerName}`
+      : `停止失败: ${err.message}`);
   } finally {
     state.busyAction = false;
     render();
   }
 }
 
+function gateInfo(item) {
+  const q = item.quality || {};
+  const phase = item.state || q.state || q.status || q.phase || item.status;
+  const action = item.nextAction || q.nextAction;
+  const lastVerify = item.lastVerify ?? q.lastVerify;
+  const verify = item.verifyStatus || lastVerify?.status || q.verifyStatus || q.verify?.status;
+  const verdict = item.lastVerdict ?? q.lastVerdict;
+  return {
+    phase, verify, action,
+    previousVerification: lastVerify?.turn && lastVerify.turn < (item.turn ?? item.turnCount) ? lastVerify.turn : null,
+    verdict: verdict?.verdict ?? verdict,
+    reviewOf: item.reviewOf || q.reviewOf,
+    reviewerId: item.reviewerId || q.reviewerId,
+    maxRevisions: item.maxRevisions ?? q.maxRevisions,
+    rounds: item.reviewRounds ?? q.reviewRounds ?? 0,
+    limit: item.maxReviewRounds ?? q.maxReviewRounds,
+    verifyRevisions: item.verifyRevisions ?? q.verifyRevisions ?? 0,
+    reviewRevisions: item.reviewRevisions ?? q.reviewRevisions ?? 0,
+    revising: phase === "revising" || action === "verify_revise" || action === "review_revise",
+    failed: ["failed", "exhausted", "blocked"].includes(phase) || ["failed", "timed_out", "spawn_error"].includes(verify),
+  };
+}
+
+function gateBadges(item) {
+  const g = gateInfo(item);
+  const tags = [];
+  const badge = (label, cls = "b-neutral") => tags.push(`<span class="badge ${cls}">${esc(label)}</span>`);
+  if (g.phase === "verifying" || g.verify === "running") badge("verify 验证中", "b-running");
+  else if (g.previousVerification) badge(`T${g.previousVerification} verify · ${g.verify}`, "b-neutral");
+  else if (g.verify === "passed") badge("verify ✓", "b-waiting");
+  else if (g.verify) badge(`verify ${g.failed ? "✕ " : ""}${g.verify}`, g.failed ? "b-failed" : "b-neutral");
+  else if (item.verifyCmd) badge("verify 待验证");
+  if (g.phase === "awaiting_review") badge("待评审", "b-warn");
+  if (g.reviewOf || g.reviewerId || g.rounds || g.verdict || g.phase === "awaiting_review" || item.preset === "judge" || item.preset === "audit") {
+    const rounds = g.limit ? ` ${g.rounds}/${g.limit}` : g.rounds ? ` ${g.rounds} 轮` : "";
+    badge(`Critic${rounds}${g.verdict ? ` · ${g.verdict}` : ""}`, g.verdict === "PASS" ? "b-waiting" : g.verdict === "REVISE" ? "b-warn" : "b-neutral");
+  }
+  if (g.revising) badge(g.action === "verify_revise" ? "验证返工" : "评审返工", "b-warn");
+  if (g.verifyRevisions) badge(`验证返工 ${g.verifyRevisions}${g.maxRevisions != null ? `/${g.maxRevisions}` : ""}`);
+  if (g.reviewRevisions) badge(`评审返工 ${g.reviewRevisions}`);
+  if (g.failed && item.quality?.errorCode && !g.verify) badge(item.quality.errorCode, "b-failed");
+  return tags.join("");
+}
+
+function retryDelay(deadline) {
+  return `剩余 ${Math.max(0, Math.ceil((deadline - Date.now()) / 1000))}s`;
+}
+
+function workerSignals(w) {
+  const conflicts = gitConflictCount(w);
+  const stall = w.stall;
+  const deadline = Date.parse(w.nextRetryAt);
+  const delay = w.retrying && Number.isFinite(deadline)
+    ? ` · <span data-retry-at="${deadline}">${retryDelay(deadline)}</span>` : "";
+  const reason = [w.retryKind, w.retryStrategy, w.lastRetryReason].filter(Boolean).join(" · ");
+  const silence = Number.isFinite(stall?.silenceSec) ? ` · 静默 ${stall.silenceSec >= 60 ? `${Math.floor(stall.silenceSec / 60)}m` : `${stall.silenceSec}s`}` : "";
+  return `<span class="worker-config">${esc(w.model || "默认模型")} · ${esc(w.reasoningEffort || "默认深度")} · ${esc(w.preset || "default")}${w.qualityProfile ? ` · ${esc(w.qualityProfile)}` : ""}</span>
+    ${conflicts > 0 ? `<span class="badge b-failed">Git 冲突 ${esc(conflicts)}</span>` : ""}
+    ${w.retrying || w.retryCount > 0 ? `<span class="badge ${w.retrying ? "b-warn" : "b-neutral"}" title="${esc(reason)}">↻ ${w.retrying ? "重试" : "已重试"} ${esc(w.retryCount || 0)}${w.retryMax != null ? `/${esc(w.retryMax)}` : ""}${delay}</span>` : ""}
+    ${w.retrying && reason ? `<span class="retry-reason" title="${esc(reason)}">${esc(reason)}</span>` : ""}
+    ${hasStall(w) ? `<span class="badge ${stall.level === "critical" ? "b-failed" : "b-warn"}" title="${esc(stall.reason)}">⚠ ${stall.level === "critical" ? "疑似停滞" : "长时间无进展"}${esc(silence)}</span>` : ""}
+    ${gateBadges(w)}`;
+}
+
+function hasStall(w) {
+  return ["critical", "warning"].includes(w.stall?.level);
+}
+
+function gitConflictCount(w) {
+  const counts = w.gitSummary?.counts;
+  return counts?.conflicted ?? counts?.unmerged ?? 0;
+}
+
+function issuePriority(w) {
+  if (["failed", "blocked"].includes(w.status) || gitConflictCount(w) > 0) return 1;
+  if (hasStall(w)) return w.stall.level === "critical" ? 2 : 3;
+  if (w.retrying) return 4;
+  const g = gateInfo(w);
+  if (g.failed || g.revising || g.verdict === "REVISE") return 5;
+  if (["awaiting_review", "queued"].includes(g.phase)) return 6;
+  return 0;
+}
+
+function workerList(workers, filter) {
+  const attention = workers.filter(issuePriority);
+  const visible = filter === "all" ? workers : attention;
+  const rows = state.issuesFirst ? [...visible].sort((a, b) => (issuePriority(a) || 99) - (issuePriority(b) || 99)) : visible;
+  const controls = `<div class="list-controls">
+    <div class="seg">${[["all", "全部", workers.length], ["attention", "需关注", attention.length]].map(([id, label, count]) =>
+      `<button class="seg-btn ${filter === id ? "active" : ""}" type="button" data-filter="${id}" aria-pressed="${filter === id}">${label} ${count}</button>`).join("")}</div>
+    <button class="btn btn-xs" type="button" data-sort-issues aria-pressed="${state.issuesFirst}">${state.issuesFirst ? "✓ " : ""}异常优先</button></div>`;
+  return { rows, controls };
+}
+
+function fleetKpis(data) {
+  const stats = data.fleetStats || {};
+  const fleet = data.fleet || [];
+  const metrics = [
+    ["重试中", stats.retrying ?? fleet.filter(w => w.retrying).length, "warn"],
+    ["排队中", stats.queued ?? data.queue?.length, "warn"],
+    ["疑似停滞", stats.stalled ?? (fleet.some(w => w.stall) ? fleet.filter(hasStall).length : null), "danger"],
+    ["验证中", stats.verifying], ["待评审", stats.awaitingReview],
+  ];
+  return `<div class="fleet-metrics" aria-label="全局状态">${metrics.map(([label, value, tone]) =>
+    `<span class="kpi-item">${label} <span class="kpi-num ${value > 0 && tone ? tone : ""}">${esc(value ?? "–")}</span></span>`).join("")}</div>`;
+}
+
+function renderTierSelect(data) {
+  if (!Array.isArray(data.quotaTiers) || !data.quotaTiers.length) return "";
+  const title = data.quotaTier?.source === "env"
+    ? "当前由环境变量 CODEX_SWARM_TIER 锁定，修改将写入 settings.json，移除环境变量后生效"
+    : "切换全局额度档位，实际并发上限以旁边的并发数为准";
+  const selected = state.pendingTier ?? data.quotaTier?.id;
+  const disabled = state.pendingTier || !state.connected || !state.canCallServer;
+  return `<select id="tier-select" class="swarm-select" aria-label="全局额度档位" title="${title}" ${disabled ? "disabled" : ""}>
+    ${data.quotaTiers.map(({ id, shortLabel }) =>
+      `<option value="${esc(id)}"${id === selected ? " selected" : ""}>${esc(shortLabel)}</option>`).join("")}
+  </select>`;
+}
+
+async function changeQuotaTier(tier) {
+  if (state.pendingTier || !state.connected || !state.canCallServer) return;
+  const choice = state.data?.quotaTiers?.find(t => t.id === tier);
+  if (!choice) return;
+  state.pendingTier = tier;
+  render();
+  try {
+    const result = await callAppTool("app_set_tier", { tier });
+    // Keep the effective settings even if the following snapshot fails.
+    if (result?.quotaTier) state.data.quotaTier = result.quotaTier;
+    if (result?.maxConcurrent != null) state.data.maxConcurrent = result.maxConcurrent;
+    showToast(state.data.quotaTier?.source === "env"
+      ? `已保存 ${choice.shortLabel}，移除 CODEX_SWARM_TIER 后生效`
+      : `额度档位已切换至 ${choice.shortLabel}`);
+  } catch (err) {
+    showToast(`切换额度档位失败：${err.message}`);
+    return;
+  } finally {
+    state.pendingTier = null;
+    render();
+  }
+  await refreshState({ silent: true });
+}
+
 function renderTopbar(data) {
-  const running = data?.globalRunningCount ?? 0;
-  const maxCap = data?.maxConcurrent ?? 24;
-  const pct = Math.min(100, Math.round((running / Math.max(1, maxCap)) * 100));
+  const running = data.fleetStats?.occupied ?? data.globalRunningCount ?? data.fleet?.length ?? 0;
+  const maxCap = data.maxConcurrent ?? data.quotaTier?.maxConcurrent ?? 24;
   const fillCls = running >= maxCap ? "full" : running >= Math.ceil(maxCap * 0.7) ? "warn" : "";
   const swarms = data?.swarms || [];
 
@@ -529,7 +778,7 @@ function renderTopbar(data) {
         .join("")
     : `<option value="">暂无 Swarm 记录</option>`;
 
-  const curRunning = (data?.currentSwarm?.workers || []).filter((w) => isRunningStatus(w.status)).length;
+  const curRunning = (data?.currentSwarm?.workers || []).filter((w) => isRunningStatus(workerStatus(w))).length;
   const confirming = Date.now() <= state.confirmKillAllUntil;
 
   return `
@@ -539,17 +788,21 @@ function renderTopbar(data) {
         <span>Codex Swarm</span>
       </div>
       <div class="seg">
-        <button class="seg-btn ${state.topView === "fleet" ? "active" : ""}" type="button" data-top-view="fleet">全局运行 (${running})</button>
+        <button class="seg-btn ${state.topView === "fleet" ? "active" : ""}" type="button" data-top-view="fleet">全局舰队 (${esc(running)})</button>
         <button class="seg-btn ${state.topView === "swarm" ? "active" : ""}" type="button" data-top-view="swarm">当前蜂群</button>
       </div>
       ${state.topView === "swarm" ? `<select class="swarm-select" id="swarm-select" title="切换 Swarm">${options}</select>` : ""}
-      <div class="cap-pill" title="全局同时运行的 Codex 进程上限">
-        <span>并发 ${running}/${maxCap}</span>
-        <span class="cap-bar"><span class="cap-fill ${fillCls}" style="width:${pct}%"></span></span>
+      <div class="capacity">
+        ${renderTierSelect(data)}
+        <div class="cap-pill" title="全局并发槽位占用，包含启动和退避">
+          <span>并发 ${esc(running)}/${esc(maxCap)}</span>
+          <progress class="cap-bar ${fillCls}" value="${esc(running)}" max="${esc(maxCap)}" aria-label="并发槽位占用"></progress>
+        </div>
       </div>
+      ${fleetKpis(data)}
       <div class="spacer"></div>
       <button class="btn btn-xs" id="btn-live" type="button" title="自动轮询刷新">
-        ${state.autoRefresh ? (running > 0 ? "● 2.5s" : "● 自动") : "○ 暂停"}
+        ${state.autoRefresh ? (activeFleet(data) ? "● 2.5s" : "● 自动") : "○ 暂停"}
       </button>
       <button class="btn btn-xs" id="btn-refresh" type="button">刷新</button>
       ${
@@ -562,52 +815,45 @@ function renderTopbar(data) {
 }
 
 function renderFleetView(data) {
-  const fleet = data?.fleet || [];
-  if (fleet.length === 0) {
-    return `
-      <div class="empty" style="width:100%">
-        <div class="empty-title">当前全局无运行中的 Codex worker (0/${data?.maxConcurrent ?? 24})</div>
-        <div class="empty-sub">点击顶部「当前蜂群」可查看历史蜂群的完整报告、产物黑板和执行时间线。</div>
-        <button class="btn btn-primary" type="button" data-top-view="swarm">查看当前蜂群</button>
-      </div>
-    `;
-  }
-  const rows = fleet
-    .map(
-      (f) => `
-      <div class="fleet-row" data-jump-swarm="${esc(f.swarmId)}" data-jump-worker="${esc(f.name)}">
-        <div class="wc-top">
-          <span class="status-dot st-${esc(f.status)}"></span>
-          <strong style="font-size:13px">@${esc(f.name)}</strong>
-          <span class="badge b-running">${esc(statusLabel(f.status))}</span>
-          <span class="badge b-neutral">${esc(f.swarmTitle)}</span>
-          ${f.branch ? `<span class="badge b-warn">${esc(f.branch)}</span>` : ""}
-          <span class="spacer"></span>
-          <span style="font-size:11px;color:var(--fg-3)">T${f.turnCount} · ${esc(fmtDuration(f.startedAt, null))} · ${esc(fmtAge(f.lastEventAt))} · ${f.commandCount} cmd</span>
-        </div>
-        ${f.activeCommand ? `<div class="wc-cmd-pill">▸ $ ${esc(f.activeCommand)}</div>` : ""}
-        <div class="wc-activity">${esc(f.latestCommentary || f.latestActivity || "运行中…")}</div>
-      </div>`
-    )
-    .join("");
-
-  return `
-    <div class="fleet-wrap">
-      <div class="section-row" style="margin-top:0">
-        <span class="section-title">全局实时运行舰队 (${fleet.length}/${data?.maxConcurrent ?? 24}) · 点击任意卡片直达详情</span>
-        <span style="font-size:11px;color:var(--fg-3)">更新 ${esc(state.lastUpdatedText)}</span>
-      </div>
-      ${rows}
-    </div>
-  `;
+  const { rows, controls } = workerList(data.fleet || [], state.fleetFilter);
+  const cards = rows.map(f => `
+    <button type="button" class="fleet-row" data-jump-swarm="${esc(f.swarmId)}" data-jump-worker="${esc(f.name)}">
+      <span class="wc-top">
+        <span class="status-dot st-${esc(workerStatus(f))}"></span>
+        <strong class="wc-name">@${esc(f.name)}</strong>
+        ${statusBadge(workerStatus(f))}
+        <span class="spacer"></span>
+        <span class="muted">T${esc(f.turnCount)} · ${esc(fmtDuration(f.startedAt, f.finishedAt))} · ${esc(f.commandCount ?? 0)} cmd</span>
+      </span>
+      <span class="fleet-title">${esc(f.swarmTitle || f.swarmId)}${f.branch ? ` · ${esc(f.branch)}` : ""}</span>
+      <span class="signals">${workerSignals(f)}</span>
+      ${!f.retrying && f.activeCommand ? `<span class="wc-cmd-pill">▸ $ ${esc(f.activeCommand)}</span>` : ""}
+      ${!f.retrying ? `<span class="wc-activity">${esc(fmtAge(f.lastProgressAt || f.lastEventAt))} ${esc(f.latestCommentary || f.latestActivity || "等待输出…")}</span>` : ""}
+    </button>`).join("");
+  const empty = state.fleetFilter === "all" ? "当前全局无运行中的 worker" : "运行中的 worker 暂无异常";
+  const extras = [["排队任务", data.queue, true], ["最近异常", data.recentAlerts, false]].map(([label, items, queued]) => {
+    if (!items?.length) return "";
+    return `<section class="fleet-extra"><strong>${label} · ${items.length}</strong>${items.map(item => {
+      const name = item.workerName || item.name;
+      return `<button type="button" class="fleet-link" data-jump-swarm="${esc(item.swarmId)}"
+        data-jump-worker="${queued ? "" : esc(name)}" data-turn="${esc(item.turn)}">
+        <strong>${esc(name || item.nodeId || item.kind)}</strong> · ${esc(item.swarmTitle || item.swarmId)} · ${esc(item.message || item.reason || item.error || item.pipelineId)}
+      </button>`;
+    }).join("")}</section>`;
+  }).join("");
+  return `<div class="fleet-wrap">
+    <div class="pane-head">${controls}<span class="muted">更新 ${esc(state.lastUpdatedText)}</span></div>
+    <div id="fleet-list"><div class="fleet-grid">${cards || `<div class="empty-sub">${empty}</div>`}</div>${extras}</div>
+  </div>`;
 }
 
 function renderKpiBar(swarm) {
   if (!swarm) return "";
   const workers = swarm.workers || [];
-  let running = 0, waiting = 0, failed = 0, killed = 0, tokIn = 0, tokOut = 0;
+  let running = 0, cancelling = 0, waiting = 0, failed = 0, killed = 0, tokIn = 0, tokOut = 0;
   for (const w of workers) {
-    if (isRunningStatus(w.status)) running++;
+    if (workerStatus(w) === "cancelling") cancelling++;
+    else if (isRunningStatus(w.status)) running++;
     else if (w.status === "waiting") waiting++;
     else if (w.status === "failed") failed++;
     else if (w.status === "killed") killed++;
@@ -618,70 +864,53 @@ function renderKpiBar(swarm) {
   }
   return `
     <div class="kpi-bar">
-      <span class="kpi-item">运行 <span class="kpi-num" style="color:var(--fg-info)">${running}</span></span>
-      <span class="kpi-item">待命 <span class="kpi-num" style="color:var(--fg-success)">${waiting}</span></span>
-      ${failed ? `<span class="kpi-item">失败 <span class="kpi-num" style="color:var(--fg-danger)">${failed}</span></span>` : ""}
+      <span class="kpi-item">运行 <span class="kpi-num info">${running}</span></span>
+      ${cancelling ? `<span class="kpi-item">停止中 <span class="kpi-num warn">${cancelling}</span></span>` : ""}
+      <span class="kpi-item">待命 <span class="kpi-num success">${waiting}</span></span>
+      ${failed ? `<span class="kpi-item">失败 <span class="kpi-num danger">${failed}</span></span>` : ""}
       ${killed ? `<span class="kpi-item">已停 <span class="kpi-num">${killed}</span></span>` : ""}
       <span class="kpi-item">产物 <span class="kpi-num">${swarm.artifacts?.length || 0}</span></span>
       ${swarm.pipelines?.length ? `<span class="kpi-item">DAG <span class="kpi-num">${swarm.pipelines.length}</span></span>` : ""}
       <span class="kpi-item">Token <span class="kpi-num">${fmtNum(tokIn)} / ${fmtNum(tokOut)}</span></span>
       <span class="spacer"></span>
       <span class="cwd-chip" title="${esc(swarm.meta.cwd)}">${esc(swarm.meta.cwd)}</span>
-      ${state.lastUpdatedText ? `<span style="color:var(--fg-3)">${esc(state.lastUpdatedText)}</span>` : ""}
+      ${state.lastUpdatedText ? `<span class="muted">${esc(state.lastUpdatedText)}</span>` : ""}
     </div>
   `;
 }
 
+function renderWorktreeAlert(overview) {
+  if (!(overview?.overlapPathCount > 0 || overview?.unmergedPathCount > 0)) {
+    return overview?.incomplete === true
+      ? `<div class="worktree-alert">部分工作区快照不完整，无法排除路径重叠。</div>`
+      : "";
+  }
+  const row = (kind, path, names) => `<div class="worktree-path"><strong>${kind}</strong> <code>${esc(path)}</code>
+    <div class="signals">${names.filter(Boolean).map(name => `<button type="button" class="btn btn-xs" data-open-worker="${esc(name)}">@${esc(name)}</button>`).join("")}</div></div>`;
+  return `<section class="worktree-alert ${overview.unmergedPathCount > 0 ? "conflict" : ""}">
+    <strong>⚠ Worktree · 重叠 ${esc(overview.overlapPathCount ?? 0)} · 未合并 ${esc(overview.unmergedPathCount ?? 0)}</strong>
+    ${overview.incomplete ? `<div>快照不完整，仅显示已知风险</div>` : ""}
+    <div class="risk-list">
+      ${(overview.unmerged || []).map(f => row("Git 冲突", f.path, [f.worker])).join("")}
+      ${(overview.overlaps || []).map(f => row("路径重叠", f.path, f.workers || [])).join("")}
+    </div>
+  </section>`;
+}
+
 function renderRoster(swarm) {
   const workers = swarm.workers || [];
-  const artCount = swarm.artifacts?.length || 0;
-  const pipeCount = swarm.pipelines?.length || 0;
-
-  const navCards = `
-    <div class="worker-card ${state.viewMode === "board" ? "selected" : ""}" data-view-mode="board">
-      <div class="wc-top">
-        <span class="wc-name">共享消息板</span>
-        <span class="badge b-neutral">${swarm.board?.length || 0} 条</span>
-        <span class="spacer"></span>
-        <span style="font-size:11px;color:var(--fg-3)">Board</span>
-      </div>
-      <div class="wc-activity">${esc(
-        swarm.board?.length
-          ? `${swarm.board[swarm.board.length - 1].from}: ${swarm.board[swarm.board.length - 1].body}`
-          : "暂无消息"
-      )}</div>
-    </div>
-    <div class="worker-card ${state.viewMode === "artifacts" ? "selected" : ""}" data-view-mode="artifacts">
-      <div class="wc-top">
-        <span class="wc-name">无损产物黑板</span>
-        <span class="badge b-waiting">${artCount} 份</span>
-        <span class="spacer"></span>
-        <span style="font-size:11px;color:var(--fg-3)">Artifacts</span>
-      </div>
-      <div class="wc-activity">${artCount ? esc(swarm.artifacts[0].title || swarm.artifacts[0].artifactId) : "暂无已发布报告或产物"}</div>
-    </div>
-    ${
-      pipeCount > 0
-        ? `<div class="worker-card ${state.viewMode === "pipelines" ? "selected" : ""}" data-view-mode="pipelines">
-            <div class="wc-top">
-              <span class="wc-name">DAG 流水线</span>
-              <span class="badge ${badgeClassForState(swarm.pipelines[0].status)}">${pipeCount} 条</span>
-              <span class="spacer"></span>
-              <span style="font-size:11px;color:var(--fg-3)">DAG</span>
-            </div>
-            <div class="wc-activity">${esc(swarm.pipelines[0].name)} [${esc(statusLabel(swarm.pipelines[0].status))}]</div>
-          </div>`
-        : ""
-    }
-  `;
-
-  const workerCards = workers
+  const { rows, controls } = workerList(workers, state.rosterFilter);
+  const navCards = `<nav class="roster-nav" aria-label="蜂群视图">${[
+    ["board", "消息板", swarm.board?.length], ["artifacts", "产物", swarm.artifacts?.length], ["pipelines", "DAG", swarm.pipelines?.length],
+  ].map(([mode, label, count]) => `<button class="btn btn-xs ${state.viewMode === mode ? "btn-primary" : ""}" type="button" data-view-mode="${mode}">${label} ${count || 0}</button>`).join("")}</nav>`;
+  const workerCards = rows
     .map((w) => {
       const sel = state.viewMode === "worker" && state.selectedWorker === w.name ? "selected" : "";
       const dur = fmtDuration(w.startedAt, w.finishedAt);
-      const age = fmtAge(w.lastEventAt);
+      const age = fmtAge(w.lastProgressAt || w.lastEventAt);
       const tok = w.usage ? `${fmtNum(w.usage.input_tokens || 0)}/${fmtNum(w.usage.output_tokens || 0)}` : "";
-      const running = isRunningStatus(w.status);
+      const status = workerStatus(w);
+      const running = isRunningStatus(status);
       const preview = running
         ? w.latestCommentary || w.latestActivity || "等待输出…"
         : w.latestActivity || w.error || "无摘要";
@@ -689,9 +918,9 @@ function renderRoster(swarm) {
       return `
         <div class="worker-card ${sel}" data-worker="${esc(w.name)}">
           <div class="wc-top">
-            <span class="status-dot st-${esc(w.status)}"></span>
-            <span class="wc-name" title="@${esc(w.name)}">@${esc(w.name)}</span>
-            <span class="badge b-${esc(w.status)}">${esc(statusLabel(w.status))}</span>
+            <span class="status-dot st-${esc(status)}"></span>
+            <button type="button" class="wc-name" title="@${esc(w.name)}">@${esc(w.name)}</button>
+            ${statusBadge(status)}
             ${w.mode === "review" ? `<span class="badge b-warn">review</span>` : ""}
             ${w.worktree ? `<span class="badge b-neutral">worktree</span>` : ""}
             <span class="spacer"></span>
@@ -701,17 +930,18 @@ function renderRoster(swarm) {
                 : ""
             }
           </div>
+          <div class="signals">${workerSignals(w)}</div>
           <div class="wc-meta">
-            <span>T${w.turnCount || 1}</span>
+            <span>T${esc(w.turnCount || 1)}</span>
             <span>${esc(dur)}</span>
             ${age ? `<span>${esc(age)}</span>` : ""}
-            ${w.commandCount ? `<span>${w.commandCount} cmd</span>` : ""}
-            ${w.gitSummary?.counts?.totalFiles ? `<span>${w.gitSummary.counts.totalFiles} Δfile</span>` : ""}
+            ${w.commandCount ? `<span>${esc(w.commandCount)} cmd</span>` : ""}
+            ${w.gitSummary?.counts?.totalFiles ? `<span>${esc(w.gitSummary.counts.totalFiles)} Δfile</span>` : ""}
             ${w.reportBytes ? `<span>${esc(fmtBytes(w.reportBytes))}</span>` : ""}
             ${tok ? `<span>tok ${esc(tok)}</span>` : ""}
           </div>
-          ${running && w.activeCommand ? `<div class="wc-cmd-pill" title="${esc(w.activeCommand)}">▸ $ ${esc(w.activeCommand)}</div>` : ""}
-          <div class="wc-activity">${esc(preview)}</div>
+          ${running && !w.retrying && w.activeCommand ? `<div class="wc-cmd-pill" title="${esc(w.activeCommand)}">▸ $ ${esc(w.activeCommand)}</div>` : ""}
+          ${w.retrying ? "" : `<div class="wc-activity">${esc(preview)}</div>`}
         </div>
       `;
     })
@@ -719,13 +949,11 @@ function renderRoster(swarm) {
 
   return `
     <div class="roster-pane">
-      <div class="pane-head">
-        <span>Workers (${workers.length})</span>
-        <span style="font-weight:400;color:var(--fg-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(swarm.meta.goal || "")}</span>
-      </div>
+      ${navCards}
+      <div class="pane-head" title="${esc(swarm.meta.goal)}">${controls}</div>
       <div class="roster-list" id="roster-list">
-        ${navCards}
-        ${workerCards || `<div style="padding:16px;text-align:center;color:var(--fg-3)">当前 Swarm 还没有派出 worker</div>`}
+        ${renderWorktreeAlert(swarm.worktreeOverview)}
+        ${workerCards || `<div class="empty-sub">${workers.length ? "暂无需关注的 worker" : "当前蜂群还没有派出 worker"}</div>`}
       </div>
     </div>
   `;
@@ -745,16 +973,16 @@ function renderBoardDetail(swarm) {
                   ? "b-running"
                   : "b-neutral";
           const artBtn = p.handoff?.artifactId
-            ? `<button class="btn btn-xs" type="button" data-open-artifact="${esc(p.handoff.artifactId)}" style="margin-top:6px">查看完整无损报告 (${esc(fmtBytes(p.handoff.bytes || 0))})</button>`
+            ? `<button class="btn btn-xs" type="button" data-open-artifact="${esc(p.handoff.artifactId)}">查看完整无损报告 (${esc(fmtBytes(p.handoff.bytes || 0))})</button>`
             : "";
           return `
             <div class="post">
               <div class="post-head">
-                <strong>#${p.seq}</strong>
+                <strong>#${esc(p.seq)}</strong>
                 <span><strong>@${esc(p.from)}</strong> → <strong>@${esc(p.to)}</strong></span>
                 <span class="badge ${kindCls}">${esc(p.kind)}</span>
                 <span class="spacer"></span>
-                <span style="color:var(--fg-3)">${esc(fmtTime(p.ts))}</span>
+                <span class="muted">${esc(fmtTime(p.ts))}</span>
               </div>
               <div class="post-body">${esc(p.body)}</div>
               ${artBtn}
@@ -769,7 +997,7 @@ function renderBoardDetail(swarm) {
       <div class="detail-head">
         <strong>共享消息板</strong>
         <span class="badge b-neutral">${esc(swarm.meta.swarmId)}</span>
-        ${swarm.meta.goal ? `<span style="color:var(--fg-2);font-size:12px">${esc(swarm.meta.goal)}</span>` : ""}
+        ${swarm.meta.goal ? `<span class="muted">${esc(swarm.meta.goal)}</span>` : ""}
       </div>
       <div class="detail-body" id="detail-body">
         <div class="board-list">${rows}</div>
@@ -778,36 +1006,38 @@ function renderBoardDetail(swarm) {
   `;
 }
 
+const renderedArtifacts = new WeakMap();
 function renderArtifactsDetail(swarm) {
   const items = swarm.artifacts || [];
   const listHtml = items.length
-    ? `<div class="chips" style="margin-bottom:10px">${items
+    ? `<div class="chips artifact-list">${items
         .map(
           (a) =>
             `<button class="btn btn-xs ${state.selectedArtifactId === a.artifactId ? "btn-primary" : ""}" type="button" data-open-artifact="${esc(a.artifactId)}">${esc(a.artifactId)} (${esc(fmtBytes(a.bytes))})</button>`
         )
         .join("")}</div>`
-    : `<div class="empty"><div class="empty-sub">暂无已发布的报告或产物</div></div>`;
+    : state.selectedArtifactId ? "" : `<div class="empty-sub">暂无已发布的报告或产物</div>`;
 
   let viewerHtml = "";
   if (state.loadingArtifact && !state.artifactPages) {
-    viewerHtml = `<div style="color:var(--fg-3);padding:12px 0">正在读取无损产物…</div>`;
+    viewerHtml = `<div class="muted">正在读取无损产物…</div>`;
   } else if (state.artifactPages && state.artifactPages.swarmId === swarm.meta.swarmId) {
     const p = state.artifactPages;
+    if (!state.showRawOutput && !renderedArtifacts.has(p)) renderedArtifacts.set(p, renderMarkdown(p.content));
     viewerHtml = `
       <div class="section-row">
         <span class="section-title">${esc(p.artifact?.title || p.artifactId)} · ${esc(fmtBytes(p.totalBytes))} · sha256=${esc((p.sha256 || "").slice(0, 12))}</span>
         <button class="btn btn-xs" id="btn-toggle-md" type="button">${state.showRawOutput ? "渲染 Markdown" : "查看原文"}</button>
       </div>
-      ${state.showRawOutput ? `<pre class="code-box">${esc(p.content)}</pre>` : `<div class="md-box">${renderMarkdown(p.content)}</div>`}
+      ${state.showRawOutput ? `<pre class="code-box">${esc(p.content)}</pre>` : `<div class="md-box">${renderedArtifacts.get(p)}</div>`}
       ${
         !p.eof
-          ? `<div style="margin-top:10px"><button class="btn btn-primary btn-xs" id="btn-load-more-art" type="button" ${state.loadingArtifact ? "disabled" : ""}>${state.loadingArtifact ? "加载中…" : `加载下一页 (已读 ${fmtBytes(p.nextOffsetBytes)} / ${fmtBytes(p.totalBytes)})`}</button></div>`
+          ? `<div class="load-more"><button class="btn btn-primary btn-xs" id="btn-load-more-art" type="button" ${state.loadingArtifact ? "disabled" : ""}>${state.loadingArtifact ? "加载中…" : `加载下一页 (已读 ${fmtBytes(p.nextOffsetBytes)} / ${fmtBytes(p.totalBytes)})`}</button></div>`
           : ""
       }
     `;
   } else if (items.length > 0) {
-    viewerHtml = `<div style="color:var(--fg-3);padding:8px 0">点击上方任意产物按钮，按 UTF-8 无损分页查看全文。</div>`;
+    viewerHtml = `<div class="muted">点击上方任意产物按钮，按 UTF-8 无损分页查看全文。</div>`;
   }
 
   return `
@@ -815,7 +1045,7 @@ function renderArtifactsDetail(swarm) {
       <div class="detail-head">
         <strong>无损产物黑板</strong>
         <span class="badge b-waiting">${items.length} 份</span>
-        <span style="font-size:11.5px;color:var(--fg-3)">不可变内容寻址 · SHA-256 校验 · 零截断交接</span>
+        <span class="muted">不可变内容寻址 · SHA-256 校验 · 零截断交接</span>
       </div>
       <div class="detail-body" id="detail-body">
         ${listHtml}
@@ -825,48 +1055,92 @@ function renderArtifactsDetail(swarm) {
   `;
 }
 
+// Longest dependency path, preserving the supplied order within each stage.
+function groupDagStages(nodes) {
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  if (byId.size !== nodes.length) throw new Error("节点 ID 重复");
+  const levels = new Map();
+  const visiting = new Set();
+  function level(id) {
+    if (levels.has(id)) return levels.get(id);
+    if (!id || !byId.has(id) || visiting.has(id)) throw new Error("依赖缺失或成环");
+    visiting.add(id);
+    const deps = byId.get(id).dependsOn ?? [];
+    if (!Array.isArray(deps)) throw new Error("依赖格式错误");
+    const index = deps.reduce((max, dep) => Math.max(max, level(dep) + 1), 0);
+    visiting.delete(id);
+    levels.set(id, index);
+    return index;
+  }
+  const stages = [];
+  for (const n of nodes) (stages[level(n.id)] ??= []).push(n);
+  return stages;
+}
+
+function artifactButton(id, label) {
+  return id ? `<button type="button" class="btn btn-xs" data-open-artifact="${esc(id)}">${esc(label)}</button>` : "";
+}
+
+function renderDagNode(n, swarm) {
+  const turn = n.completedTurn ?? n.turn ?? n.candidateTurn;
+  const name = n.workerName;
+  const bound = name && Number.isInteger(turn) && turn > 0;
+  const worker = swarm.workers?.find(w => w.name === name);
+  const deps = Array.isArray(n.dependsOn) ? n.dependsOn : [];
+  const verify = n.lastVerify;
+  // Older pipelines have no explicit report pointer. Resolve only the bound
+  // worker/turn, even after a manual follow-up has replaced the latest report.
+  const expected = `report-${name}-t${turn}`;
+  let report = n.reportArtifactId || (bound && worker?.turnCount === turn && worker.reportArtifactId);
+  if (report && /^report-.*-t\d+$/.test(report) && report !== expected) report = null;
+  if (bound && !report && (n.state === "succeeded" || n.state === "awaiting_review" || swarm.artifacts?.some(a => a.artifactId === expected))) report = expected;
+  return `<article class="dag-node">
+    <div class="wc-top"><strong>${esc(n.id)}</strong><span class="badge ${badgeClassForState(n.state)}">${esc(statusLabel(n.state))}</span></div>
+    <div class="muted">@${esc(name || n.id)}${bound ? ` · T${turn}` : ""}${n.preset ? ` · ${esc(n.preset)}` : ""}</div>
+    ${deps.length ? `<div class="dag-deps">依赖 ${esc(deps.join(", "))}${n.inheritReports === false ? " · 不继承报告" : ""}</div>` : ""}
+    ${n.reviewOf ? `<div>评审 ${esc(n.reviewOf)}</div>` : ""}
+    ${n.queueReason ? `<div class="warn">排队 · ${esc(n.queueReason)}</div>` : ""}
+    <div class="signals">${gateBadges(n)}</div>
+    ${n.errorCode || n.error ? `<div class="danger">${esc(n.errorCode)} ${esc(n.error)}</div>` : ""}
+    <div class="signals dag-links">
+      ${bound && worker ? `<button type="button" class="btn btn-xs" data-open-worker="${esc(name)}" data-turn="${turn}">查看执行</button>
+        <button type="button" class="btn btn-xs" data-open-error="${esc(name)}" data-turn="${turn}">查看报错</button>` : ""}
+      ${artifactButton(report, "查看报告")}
+      ${artifactButton(n.lastCriticArtifactId, "评审意见")}
+      ${artifactButton(verify?.stdoutArtifactId, `验证输出 T${verify?.turn ?? turn}`)}
+      ${artifactButton(verify?.stderrArtifactId, `验证报错 T${verify?.turn ?? turn}`)}
+    </div>
+  </article>`;
+}
+
 function renderPipelinesDetail(swarm) {
   const pipes = swarm.pipelines || [];
-  const body = pipes.length
-    ? pipes
-        .map(
-          (p) => `
-          <div class="dag-card">
-            <div class="wc-top">
-              <strong>${esc(p.name)}</strong>
-              <span class="badge ${badgeClassForState(p.status)}">${esc(statusLabel(p.status))}</span>
-              <span class="chip">${esc(p.pipelineId)}</span>
-              <span class="spacer"></span>
-              <span style="font-size:11px;color:var(--fg-3)">${esc(fmtTime(p.updatedAt))}</span>
-            </div>
-            ${p.nodes
-              .map(
-                (n) => `
-                <div class="dag-node">
-                  <span class="badge ${badgeClassForState(n.state)}">${esc(statusLabel(n.state))}</span>
-                  <strong>${esc(n.id)}</strong>
-                  <span style="color:var(--fg-3)">(@${esc(n.workerName)})</span>
-                  ${n.dependsOn?.length ? `<span class="chip">依赖: ${esc(n.dependsOn.join(", "))}</span>` : `<span class="chip">入口阶段</span>`}
-                  ${n.inheritReports !== false && n.dependsOn?.length ? `<span class="badge b-waiting">无损继承上游报告</span>` : ""}
-                  ${n.turn ? `<span style="font-size:11px;color:var(--fg-3)">T${n.turn}</span>` : ""}
-                  ${n.error ? `<div style="width:100%;font-size:11.5px;color:var(--fg-danger)">${esc(n.error)}</div>` : ""}
-                </div>`
-              )
-              .join("")}
-          </div>`
-        )
-        .join("")
-    : `<div class="empty"><div class="empty-sub">当前蜂群暂无 DAG 流水线</div></div>`;
-
-  return `
-    <div class="detail-pane">
-      <div class="detail-head">
-        <strong>DAG 依赖流水线</strong>
-        <span class="badge b-neutral">${pipes.length} 条</span>
+  const body = pipes.map(p => {
+    const nodes = Array.isArray(p.nodes) ? p.nodes.filter(Boolean) : [];
+    let stages, warning = "";
+    try {
+      stages = groupDagStages(nodes);
+    } catch {
+      stages = [nodes];
+      warning = "依赖图异常，按原始顺序显示节点";
+    }
+    return `<section class="dag-card">
+      <div class="wc-top"><strong>${esc(p.name)}</strong>
+        <span class="badge ${badgeClassForState(p.status)}">${esc(statusLabel(p.status))}</span>
+        <span class="chip">${esc(p.pipelineId)}</span>
+        <span class="muted">完成 ${nodes.filter(n => n.state === "succeeded").length}/${nodes.length} · ${esc(fmtTime(p.updatedAt))}</span>
       </div>
-      <div class="detail-body" id="detail-body">${body}</div>
-    </div>
-  `;
+      ${warning ? `<div class="warn">⚠ ${warning}</div>` : ""}
+      ${stages.map((stage, index) => `<section class="dag-stage">
+        ${warning ? "" : `<h3 class="section-title">阶段 ${index + 1} · ${stage.length} 个节点</h3>`}
+        <div class="${warning ? "dag-linear" : "dag-grid"}">${stage.map(n => renderDagNode(n, swarm)).join("")}</div>
+      </section>`).join("")}
+    </section>`;
+  }).join("");
+  return `<div class="detail-pane">
+    <div class="detail-head"><strong>DAG 依赖流水线</strong><span class="badge b-neutral">${pipes.length} 条</span></div>
+    <div class="detail-body" id="detail-body">${body || `<div class="empty-sub">当前蜂群暂无 DAG 流水线</div>`}</div>
+  </div>`;
 }
 
 function renderWorkerDetail(swarm) {
@@ -875,16 +1149,20 @@ function renderWorkerDetail(swarm) {
     return `<div class="detail-pane"><div class="empty"><div class="empty-sub">请在左侧选择一个 Codex worker 查看进度与产出</div></div></div>`;
   }
 
-  const detail =
-    state.workerDetail &&
-    state.workerDetail.swarm?.swarmId === swarm.meta.swarmId &&
-    state.workerDetail.worker?.name === w.name
-      ? state.workerDetail
-      : null;
-
   const turnCount = w.turnCount || 1;
-  const activeTurn = detail?.turn || state.selectedTurn || turnCount;
-  const running = isRunningStatus(w.status);
+  const activeTurn = state.selectedTurn ?? turnCount;
+  const historical = activeTurn < turnCount;
+  const detail = matchesDetail(state.workerDetail, swarm.meta.swarmId, w.name, activeTurn) ? state.workerDetail : null;
+  const status = workerStatus(w);
+  const stopping = activeTurn === turnCount && status === "cancelling";
+  const running = activeTurn === turnCount && isRunningStatus(status);
+  const gate = gateInfo(w);
+  const resumeBlocked = !historical && !stopping && w.canResume === false;
+  const protectedTurn = resumeBlocked && (w.resumeBlockedReason === "PIPELINE_OWNED" ||
+    gate.phase === "awaiting_review" || gate.phase === "verifying" || gate.verify === "running" ||
+    gate.revising || (running && gate.reviewOf));
+  const live = running && !w.retrying && w.verifyStatus !== "running";
+  const verify = detail?.verify?.turn === activeTurn ? detail.verify : null;
 
   const turnOpts = Array.from({ length: turnCount }, (_, i) => i + 1)
     .map((t) => `<option value="${t}" ${t === activeTurn ? "selected" : ""}>Turn ${t}</option>`)
@@ -896,19 +1174,19 @@ function renderWorkerDetail(swarm) {
   } else if (state.activeTab === "output") {
     const parsed = detail?.parsed;
     const activeCmds = parsed?.activeCommands || [];
-    const liveBanner = running
-      ? `<div class="section-row"><span class="section-title">实时状态</span><span style="font-size:11px;color:var(--fg-3)">最近活动 ${esc(fmtAge(w.lastEventAt))}</span></div>
-         <div class="timeline" style="margin-bottom:10px">
+    const liveBanner = live
+      ? `<div class="section-row"><span class="section-title">实时状态</span><span class="muted">最近活动 ${esc(fmtAge(w.lastEventAt))}</span></div>
+         <div class="timeline">
            ${activeCmds
              .map(
-               (c) => `<div class="tl-item tl-live"><span class="tl-tag tl-command">运行中</span><div style="min-width:0;flex:1"><div class="tl-label">$ ${esc(c.command)}</div></div></div>`
+               (c) => `<div class="tl-item tl-live"><span class="tl-tag tl-command">运行中</span><div class="tl-content"><div class="tl-label">$ ${esc(c.command)}</div></div></div>`
              )
              .join("")}
            ${
              parsed?.latestCommentary
-               ? `<div class="tl-item"><span class="tl-tag tl-commentary">进展</span><div style="min-width:0;flex:1"><div class="tl-detail" style="margin-top:0;color:var(--fg-1)">${esc(parsed.latestCommentary)}</div></div></div>`
+               ? `<div class="tl-item"><span class="tl-tag tl-commentary">进展</span><div class="tl-content"><div class="tl-detail">${esc(parsed.latestCommentary)}</div></div></div>`
                : activeCmds.length === 0
-                 ? `<div class="tl-item"><span class="tl-tag tl-system">运行中</span><div class="tl-detail" style="margin-top:0">${esc(w.latestActivity || "Codex 正在思考…")}</div></div>`
+                 ? `<div class="tl-item"><span class="tl-tag tl-system">运行中</span><div class="tl-detail">${esc(w.latestActivity || "Codex 正在思考…")}</div></div>`
                  : ""
            }
          </div>`
@@ -918,25 +1196,26 @@ function renderWorkerDetail(swarm) {
     const gitHtml =
       git && git.isGit
         ? `<div class="git-card">
-             <div class="wc-top" style="margin-bottom:4px">
-               <strong style="font-size:12px">Git 工作区快照</strong>
+             <div class="wc-top">
+               <strong>Git 工作区快照</strong>
                <span class="badge b-neutral">${esc(git.provider || "shared")}</span>
                ${git.branch ? `<span class="badge b-warn">${esc(git.branch)}</span>` : ""}
-               ${git.counts ? `<span style="font-size:11px;color:var(--fg-2)">+${git.counts.insertions || 0} / -${git.counts.deletions || 0} · ${git.counts.totalFiles || 0} files</span>` : ""}
+               ${git.counts ? `<span class="muted">+${esc(git.counts.insertions || 0)} / -${esc(git.counts.deletions || 0)} · ${esc(git.counts.totalFiles || 0)} files</span>` : ""}
              </div>
-             <div style="font-family:var(--mono);font-size:11px;color:var(--fg-3);margin-bottom:4px;word-break:break-all">${esc(git.actualCwd)}</div>
+             <div class="git-path muted">${esc(git.actualCwd)}</div>
              ${
                git.files?.length
-                 ? `<div class="chips" style="margin-bottom:0">${git.files
+                 ? `<div class="chips">${git.files
                      .slice(0, 20)
                      .map((f) => `<span class="chip">${esc(f.status)} ${esc(f.path)}</span>`)
                      .join("")}</div>`
-                 : `<div style="font-size:11.5px;color:var(--fg-3)">工作区干净（无未提交改动）</div>`
+                 : `<div class="muted">${git.statusKnown === false ? "无法确定工作区状态" : "快照未列出文件变更"}</div>`
              }
+             ${git.filesTruncated || git.files?.length > 20 ? `<div class="muted">仅显示前 ${Math.min(20, git.files?.length || 0)} 个文件</div>` : ""}
            </div>`
         : "";
 
-    const inputs = detail?.handoff?.inputs || detail?.worker?.attachments || [];
+    const inputs = detail?.handoff?.inputs ?? (historical ? [] : detail?.worker?.attachments || []);
     const inputsHtml = inputs.length
       ? `<div class="section-row"><span class="section-title">本轮无损输入产物 (${inputs.length})</span></div>
          <div class="chips">${inputs
@@ -944,12 +1223,12 @@ function renderWorkerDetail(swarm) {
            .join("")}</div>`
       : "";
 
-    const rawText = detail?.last || (running ? "" : w.latestActivity || w.error || "(无输出)");
-    const artId = detail?.handoff?.artifactId || w.reportArtifactId;
+    const rawText = detail?.last || (historical ? "(本轮无输出)" : running || stopping ? "" : w.latestActivity || w.error || "(无输出)");
+    const artId = detail?.handoff?.artifactId ?? (historical ? null : w.reportArtifactId);
     const outputSection = rawText
       ? `<div class="section-row">
            <span class="section-title">最终产出 (Turn ${activeTurn}${detail?.lastTotalBytes ? ` · ${fmtBytes(detail.lastTotalBytes)}` : ""})${detail?.lastTruncated ? " · 已截断" : ""}</span>
-           <div style="display:flex;gap:6px">
+           <div class="signals">
              ${detail?.lastTruncated && artId ? `<button class="btn btn-xs btn-primary" type="button" data-open-artifact="${esc(artId)}">分页读全文</button>` : ""}
              <button class="btn btn-xs" id="btn-toggle-md" type="button">${state.showRawOutput ? "渲染 Markdown" : "查看原文"}</button>
            </div>
@@ -959,13 +1238,13 @@ function renderWorkerDetail(swarm) {
 
     const recentCmds = (parsed?.commands || []).slice(-6).reverse();
     const cmdsHtml = recentCmds.length
-      ? `<div class="section-row"><span class="section-title">最近执行命令 (${parsed.totalCommandCount || recentCmds.length})</span></div>
+      ? `<div class="section-row"><span class="section-title">最近执行命令 (${esc(parsed.totalCommandCount || recentCmds.length)})</span></div>
          <div class="timeline">${recentCmds
            .map(
              (c) => `
            <div class="tl-item">
-             <span class="tl-tag ${c.exitCode && c.exitCode !== 0 ? "tl-error" : "tl-command"}">${c.exitCode !== null ? `exit ${c.exitCode}` : esc(c.status)}</span>
-             <div style="min-width:0;flex:1">
+             <span class="tl-tag ${c.exitCode && c.exitCode !== 0 ? "tl-error" : "tl-command"}">${c.exitCode != null ? `exit ${esc(c.exitCode)}` : esc(c.status)}</span>
+             <div class="tl-content">
                <div class="tl-label">$ ${esc(c.command)}</div>
                ${c.outputPreview ? `<details class="cmd-out"><summary>查看输出预览</summary><pre>${esc(c.outputPreview)}</pre></details>` : ""}
              </div>
@@ -974,26 +1253,31 @@ function renderWorkerDetail(swarm) {
            .join("")}</div>`
       : "";
 
-    bodyHtml = `${liveBanner}${gitHtml}${inputsHtml}${outputSection}${cmdsHtml}`;
+    const verification = verify ? `<div class="git-card">
+      <div class="signals"><strong>本轮验证</strong>${gateBadges({ verifyStatus: verify.status })}
+        ${artifactButton(verify.stdoutArtifactId, "验证输出")}${artifactButton(verify.stderrArtifactId, "验证报错")}
+      </div>${verify.errorPreview ? `<div class="error-note">${esc(verify.errorPreview)}</div>` : ""}
+    </div>` : "";
+    bodyHtml = `${liveBanner}${verification}${gitHtml}${inputsHtml}${outputSection}${cmdsHtml}`;
   } else if (state.activeTab === "timeline") {
     const parsed = detail?.parsed;
     const tl = parsed?.timeline || [];
-    const activeCmds = parsed?.activeCommands || [];
+    const activeCmds = live ? parsed?.activeCommands || [] : [];
     const headerRow = `<div class="section-row">
-      <span class="section-title">执行时间线 (${parsed?.eventCount ?? w.eventCount ?? 0} 条原始事件)</span>
+      <span class="section-title">执行时间线 (${esc(parsed?.eventCount ?? (historical ? 0 : w.eventCount ?? 0))} 条原始事件)</span>
       <button class="btn btn-xs" id="btn-toggle-raw" type="button">${state.showRawEvents ? "结构化视图" : "原始 JSONL"}</button>
     </div>`;
 
     if (state.showRawEvents) {
       bodyHtml = `${headerRow}<pre class="code-box">${esc(detail?.eventsRaw || "(暂无事件日志)")}</pre>`;
     } else if (tl.length === 0 && activeCmds.length === 0) {
-      bodyHtml = `${headerRow}<div style="color:var(--fg-3);padding:12px 0">暂无解析到的事件</div>`;
+      bodyHtml = `${headerRow}<div class="muted">暂无解析到的事件</div>`;
     } else {
       const liveItems = activeCmds
         .map(
           (c) => `<div class="tl-item tl-live">
             <span class="tl-tag tl-command">运行中</span>
-            <div style="min-width:0;flex:1"><div class="tl-label">$ ${esc(c.command)}</div></div>
+            <div class="tl-content"><div class="tl-label">$ ${esc(c.command)}</div></div>
           </div>`
         )
         .join("");
@@ -1002,7 +1286,7 @@ function renderWorkerDetail(swarm) {
         .map(
           (item) => `<div class="tl-item">
             <span class="tl-tag tl-${esc(item.kind)}">${esc(item.kind)}</span>
-            <div style="min-width:0;flex:1">
+            <div class="tl-content">
               <div class="tl-label">${esc(item.label)}</div>
               ${item.detail ? `<div class="tl-detail">${esc(item.detail)}</div>` : ""}
               ${item.output ? `<details class="cmd-out"><summary>命令输出</summary><pre>${esc(item.output)}</pre></details>` : ""}
@@ -1023,34 +1307,76 @@ function renderWorkerDetail(swarm) {
   return `
     <div class="detail-pane">
       <div class="detail-head">
-        <span class="status-dot st-${esc(w.status)}"></span>
-        <strong style="font-size:13.5px">@${esc(w.name)}</strong>
-        <span class="badge b-${esc(w.status)}">${esc(statusLabel(w.status))}</span>
+        <strong>@${esc(w.name)}</strong>
+        ${historical ? `<span class="badge b-neutral">历史 T${activeTurn} ${esc(detail?.handoff?.outcome ? statusLabel(detail.handoff.outcome) : "")}</span>` : `
+        ${statusBadge(status)}
         <span class="badge b-neutral">${esc(w.sandbox || "read-only")}</span>
         ${w.workspace?.branch ? `<span class="badge b-warn">${esc(w.workspace.branch)}</span>` : ""}
-        ${w.model ? `<span class="badge b-neutral">${esc(w.model)}</span>` : ""}
         ${w.threadId ? `<span class="chip" title="Codex Thread ID">${esc(w.threadId.slice(0, 10))}</span>` : ""}
+        ${workerSignals(w)}`}
         <span class="spacer"></span>
-        ${turnCount > 1 ? `<select class="swarm-select" style="min-width:80px;max-width:96px;flex:0 0 auto" id="turn-select">${turnOpts}</select>` : ""}
+        ${turnCount > 1 ? `<select class="swarm-select" id="turn-select">${turnOpts}</select>` : ""}
         ${
           running && state.canCallServer
             ? `<button class="btn btn-xs btn-danger" id="btn-kill-selected" type="button" ${state.busyAction ? "disabled" : ""}>停止</button>`
             : ""
         }
       </div>
+      ${protectedTurn ? `<div class="gate-notice" role="status">此 worker 处于活动质量门禁或评审保护中，暂时无法发送追问。</div>` : ""}
+      ${resumeBlocked && !protectedTurn && status === "waiting" ? `<div class="gate-notice" role="status">此 worker 暂时无法续跑，请检查质量门禁、评审状态和工作区。</div>` : ""}
+      ${stopping ? `<div class="gate-notice" role="status">已请求停止，等待确认进程退出。</div>` : ""}
       <div class="tab-row">
         <button class="tab ${state.activeTab === "output" ? "active" : ""}" type="button" data-tab="output">产出与进展</button>
         <button class="tab ${state.activeTab === "timeline" ? "active" : ""}" type="button" data-tab="timeline">执行时间线</button>
         <button class="tab ${state.activeTab === "prompt" ? "active" : ""}" type="button" data-tab="prompt">Prompt</button>
         <button class="tab ${state.activeTab === "stderr" ? "active" : ""}" type="button" data-tab="stderr">Stderr${stderrLen ? " •" : ""}</button>
       </div>
-      <div class="detail-body" id="detail-body">${bodyHtml}</div>
+      <div class="detail-body" id="detail-body">${state.detailError ? `<div class="error-note">${esc(state.detailError)}</div>` : ""}${bodyHtml}</div>
     </div>
   `;
 }
 
+function syncComposerModelSelect(w) {
+  const sel = document.getElementById("composer-model");
+  if (!sel) return;
+  const models = state.data?.availableModels?.models || [];
+  const curModel = w?.model || "";
+  const sig = `${curModel}|${models.map((m) => m.slug).join(",")}`;
+  if (sig === state.composerModelSig) return;
+  state.composerModelSig = sig;
+
+  const prevVal = state.selectedComposerModel || "";
+  const groups = models.filter((m) => m.isGroup);
+  const direct = models.filter((m) => !m.isGroup);
+  const parts = [
+    `<option value="">${esc(curModel ? `保持当前 (${curModel})` : "保持当前模型")}</option>`,
+  ];
+  if (groups.length > 0) {
+    parts.push(
+      `<optgroup label="Routing Groups">${groups
+        .map((m) => `<option value="${esc(m.slug)}">${esc(m.slug)} — ${esc(m.displayName)}</option>`)
+        .join("")}</optgroup>`
+    );
+  }
+  if (direct.length > 0) {
+    parts.push(
+      `<optgroup label="Direct Models">${direct
+        .map((m) => `<option value="${esc(m.slug)}">${esc(m.slug)}</option>`)
+        .join("")}</optgroup>`
+    );
+  }
+  sel.innerHTML = parts.join("");
+  if (prevVal && models.some((m) => m.slug === prevVal)) {
+    sel.value = prevVal;
+  } else {
+    sel.value = "";
+    state.selectedComposerModel = "";
+  }
+}
+
 function updateComposer() {
   const bar = document.getElementById("composer-bar");
+  const sel = document.getElementById("composer-model");
   const inp = document.getElementById("composer-input");
   const btn = document.getElementById("composer-btn");
   if (!bar || !inp || !btn) return;
@@ -1063,6 +1389,7 @@ function updateComposer() {
 
   if (state.viewMode === "board") {
     bar.classList.remove("hidden");
+    sel?.classList.add("hidden");
     inp.placeholder = "向共享消息板广播一条协调备注…";
     btn.textContent = "发布";
     inp.disabled = state.busyAction;
@@ -1072,9 +1399,18 @@ function updateComposer() {
 
   if (state.viewMode === "worker") {
     const w = (swarm.workers || []).find((x) => x.name === state.selectedWorker);
-    const canResume = w && w.status === "waiting" && Boolean(w.threadId);
-    if (canResume) {
+    if (canResumeWorker(w)) {
       bar.classList.remove("hidden");
+      if (sel) {
+        const hasModels = (state.data?.availableModels?.models || []).length > 0;
+        if (hasModels) {
+          sel.classList.remove("hidden");
+          syncComposerModelSelect(w);
+          sel.disabled = state.busyAction;
+        } else {
+          sel.classList.add("hidden");
+        }
+      }
       inp.placeholder = `向 @${w.name} 发送追问或修改意见（codex exec resume）…`;
       btn.textContent = "继续执行";
       inp.disabled = state.busyAction;
@@ -1082,7 +1418,32 @@ function updateComposer() {
       return;
     }
   }
+  inp.disabled = true;
+  btn.disabled = true;
   bar.classList.add("hidden");
+}
+
+// Keep unchanged panes mounted (especially static turns, DAG and large reports).
+const lastHtml = new WeakMap();
+function updatePane(el, html) {
+  if (lastHtml.get(el) === html) return;
+  el.innerHTML = html;
+  lastHtml.set(el, html);
+}
+
+let previousSwarm = null;
+let previousDetail = null;
+let countdownTimer;
+function updateCountdowns() {
+  clearTimeout(countdownTimer);
+  if (document.hidden) return;
+  let active = false;
+  for (const el of document.querySelectorAll("[data-retry-at]")) {
+    const deadline = Number(el.dataset.retryAt);
+    el.textContent = retryDelay(deadline);
+    if (deadline > Date.now()) active = true;
+  }
+  if (active) countdownTimer = setTimeout(updateCountdowns, 1000);
 }
 
 function render() {
@@ -1090,197 +1451,137 @@ function render() {
   const kpiSlot = document.getElementById("kpi-slot");
   const contentSlot = document.getElementById("content-slot");
   if (!topSlot || !kpiSlot || !contentSlot) return;
-
-  const prevRosterScroll = document.getElementById("roster-list")?.scrollTop || 0;
-  const prevDetailScroll = document.getElementById("detail-body")?.scrollTop || 0;
-
+  const oldFleet = document.getElementById("fleet-list");
+  if (oldFleet) state.fleetScroll = oldFleet.scrollTop;
   const data = state.data;
+  const swarm = data?.currentSwarm;
+  const fleet = state.topView === "fleet";
+  const stale = state.error ? `<div class="error-note" role="status">同步失败 · ${esc(state.error)}</div>` : "";
+  updatePane(topSlot, data ? renderTopbar(data) + stale : "");
+  updatePane(kpiSlot, !fleet && swarm ? renderKpiBar(swarm) : "");
   if (!data) {
-    topSlot.innerHTML = "";
-    kpiSlot.innerHTML = "";
-    contentSlot.innerHTML = `
-      <div class="empty" style="width:100%">
-        <div class="empty-title">${state.error ? "连接或加载失败" : state.connecting ? "正在连接 Codex Swarm…" : "正在加载…"}</div>
-        <div class="empty-sub">${esc(state.error || "正在同步本地 Codex 蜂群状态。")}</div>
-        <button class="btn btn-primary" id="btn-retry" type="button" ${state.connecting ? "disabled" : ""}>${state.connecting ? "连接中…" : "重试连接"}</button>
-      </div>
-    `;
-    document.getElementById("btn-retry")?.addEventListener("click", () => {
-      if (!state.connected) void boot();
-      else void refreshState();
-    });
-    updateComposer();
-    return;
+    updatePane(contentSlot, `<div class="empty">
+      <div class="empty-title">${state.error ? "连接或加载失败" : state.connecting ? "正在连接 Codex Swarm…" : "正在加载…"}</div>
+      <div class="empty-sub">${esc(state.error || "正在同步本地 Codex 蜂群状态。")}</div>
+      <button class="btn btn-primary" id="btn-retry" type="button" ${state.connecting ? "disabled" : ""}>${state.connecting ? "连接中…" : "重试连接"}</button>
+    </div>`);
+  } else if (fleet) {
+    updatePane(contentSlot, renderFleetView(data));
+    const list = document.getElementById("fleet-list");
+    if (list) list.scrollTop = state.fleetScroll;
+  } else if (!swarm) {
+    updatePane(contentSlot, `<div class="empty">
+      <div class="empty-title">还没有 Codex Swarm 记录</div>
+      <div class="empty-sub">派出 worker 后，这里会显示实时进展、报告和执行时间线。</div>
+      <button class="btn btn-primary" id="btn-empty-refresh" type="button">立即刷新</button>
+    </div>`);
+  } else {
+    const sameSwarm = previousSwarm === swarm.meta.swarmId;
+    const detailKey = JSON.stringify([swarm.meta.swarmId, state.viewMode, state.selectedWorker, state.selectedTurn, state.activeTab, state.selectedArtifactId]);
+    const rosterY = sameSwarm && document.getElementById("roster-list")?.scrollTop;
+    const detailY = detailKey === previousDetail && document.getElementById("detail-body")?.scrollTop;
+    previousSwarm = swarm.meta.swarmId;
+    previousDetail = detailKey;
+    updatePane(contentSlot, `<div class="main"><div id="roster-slot"></div><div id="detail-slot"></div></div>`);
+    updatePane(document.getElementById("roster-slot"), renderRoster(swarm));
+    const detailHtml = state.viewMode === "board" ? renderBoardDetail(swarm)
+      : state.viewMode === "artifacts" ? renderArtifactsDetail(swarm)
+      : state.viewMode === "pipelines" ? renderPipelinesDetail(swarm) : renderWorkerDetail(swarm);
+    updatePane(document.getElementById("detail-slot"), detailHtml);
+    const roster = document.getElementById("roster-list");
+    const detail = document.getElementById("detail-body");
+    if (roster) roster.scrollTop = rosterY || 0;
+    if (detail) detail.scrollTop = detailY || 0;
   }
-
-  topSlot.innerHTML = renderTopbar(data);
-
-  if (state.topView === "fleet") {
-    kpiSlot.innerHTML = "";
-    contentSlot.innerHTML = renderFleetView(data);
-    bindEvents();
-    updateComposer();
-    return;
-  }
-
-  const swarm = data.currentSwarm;
-  if (!swarm) {
-    kpiSlot.innerHTML = "";
-    contentSlot.innerHTML = `
-      <div class="empty" style="width:100%">
-        <div class="empty-title">还没有 Codex Swarm 记录</div>
-        <div class="empty-sub">在对话里让我派 Codex 干活，这里会自动实时显示全局运行舰队、无损产物黑板、DAG 流水线与每一步命令输出。</div>
-        <button class="btn btn-primary" id="btn-empty-refresh" type="button">立即刷新</button>
-      </div>
-    `;
-    document.getElementById("btn-empty-refresh")?.addEventListener("click", () => void refreshState());
-    bindEvents();
-    updateComposer();
-    return;
-  }
-
-  kpiSlot.innerHTML = renderKpiBar(swarm);
-  let detailHtml;
-  if (state.viewMode === "board") detailHtml = renderBoardDetail(swarm);
-  else if (state.viewMode === "artifacts") detailHtml = renderArtifactsDetail(swarm);
-  else if (state.viewMode === "pipelines") detailHtml = renderPipelinesDetail(swarm);
-  else detailHtml = renderWorkerDetail(swarm);
-
-  contentSlot.innerHTML = `
-    <div class="main" style="width:100%">
-      ${renderRoster(swarm)}
-      ${detailHtml}
-    </div>
-  `;
-
-  const newRoster = document.getElementById("roster-list");
-  if (newRoster && prevRosterScroll > 0) newRoster.scrollTop = prevRosterScroll;
-  const newDetail = document.getElementById("detail-body");
-  if (newDetail && prevDetailScroll > 0) newDetail.scrollTop = prevDetailScroll;
-
-  bindEvents();
+  updateCountdowns();
   updateComposer();
 }
 
-function bindEvents() {
-  document.getElementById("btn-refresh")?.addEventListener("click", () => void refreshState());
-  document.getElementById("btn-live")?.addEventListener("click", () => {
-    state.autoRefresh = !state.autoRefresh;
-    render();
-    schedulePoll();
-  });
-  document.getElementById("btn-kill-all")?.addEventListener("click", () => void handleKillWorker(null, true));
-  document.getElementById("btn-kill-selected")?.addEventListener("click", () => {
-    if (state.selectedWorker) void handleKillWorker(state.selectedWorker, false);
-  });
-
-  document.querySelectorAll("[data-top-view]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.topView = btn.getAttribute("data-top-view");
-      render();
-      if (state.topView === "swarm" && state.viewMode === "worker" && state.selectedWorker) {
-        void loadWorkerDetail(true);
-      }
-    });
-  });
-
-  document.querySelectorAll("[data-jump-swarm]").forEach((row) => {
-    row.addEventListener("click", () => {
-      const sId = row.getAttribute("data-jump-swarm");
-      const wName = row.getAttribute("data-jump-worker");
-      state.topView = "swarm";
-      state.viewMode = "worker";
-      state.selectedSwarmId = sId;
-      state.userPinnedSwarm = true;
-      state.selectedWorker = wName;
-      state.selectedTurn = null;
-      state.workerDetail = null;
-      void refreshState();
-    });
-  });
-
-  document.getElementById("swarm-select")?.addEventListener("change", (e) => {
-    state.selectedSwarmId = e.target.value || null;
-    state.userPinnedSwarm = true;
-    state.selectedWorker = null;
-    state.selectedTurn = null;
-    state.workerDetail = null;
-    state.selectedArtifactId = null;
-    state.artifactPages = null;
-    state.confirmKillAllUntil = 0;
-    state.viewMode = "worker";
-    void refreshState();
-  });
-
-  document.getElementById("turn-select")?.addEventListener("change", (e) => {
-    const val = Number.parseInt(e.target.value, 10);
-    state.selectedTurn = Number.isInteger(val) ? val : null;
-    void loadWorkerDetail(true);
-  });
-
-  document.querySelectorAll("[data-view-mode]").forEach((el) => {
-    el.addEventListener("click", () => {
-      state.viewMode = el.getAttribute("data-view-mode");
-      render();
-    });
-  });
-
-  document.querySelectorAll("[data-open-artifact]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const aid = btn.getAttribute("data-open-artifact");
-      state.topView = "swarm";
-      state.viewMode = "artifacts";
-      void loadArtifact(aid, { append: false });
-    });
-  });
-
-  document.getElementById("btn-load-more-art")?.addEventListener("click", () => {
-    if (state.selectedArtifactId) {
-      void loadArtifact(state.selectedArtifactId, { append: true });
-    }
-  });
-
-  document.querySelectorAll("[data-worker]").forEach((el) => {
-    el.addEventListener("click", (e) => {
-      if (e.target.closest("[data-kill-worker]")) return;
-      const name = el.getAttribute("data-worker");
-      state.viewMode = "worker";
-      if (state.selectedWorker !== name) {
-        state.selectedWorker = name;
-        state.selectedTurn = null;
-        state.workerDetail = null;
-      }
-      render();
-      void loadWorkerDetail(true);
-    });
-  });
-
-  document.querySelectorAll("[data-kill-worker]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const name = btn.getAttribute("data-kill-worker");
-      if (name) void handleKillWorker(name, false);
-    });
-  });
-
-  document.querySelectorAll("[data-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.activeTab = btn.getAttribute("data-tab");
-      render();
-    });
-  });
-
-  document.getElementById("btn-toggle-md")?.addEventListener("click", () => {
-    state.showRawOutput = !state.showRawOutput;
-    render();
-  });
-
-  document.getElementById("btn-toggle-raw")?.addEventListener("click", () => {
-    state.showRawEvents = !state.showRawEvents;
-    render();
-  });
+function openWorker(name, turn = null, tab = "output") {
+  const w = state.data?.currentSwarm?.workers?.find(w => w.name === name);
+  if (!w || (turn != null && (!Number.isInteger(turn) || turn < 1 || turn > w.turnCount))) {
+    showToast("目标 worker 或轮次暂不可用");
+    return;
+  }
+  selectWorker(name, turn, tab);
+  if (state.connected && state.canCallServer) void loadWorkerDetail();
+  else render();
 }
 
+// Attach once. Polls can replace individual panes without duplicating actions.
+const shell = document.getElementById("app-shell");
+shell.addEventListener("change", e => {
+  if (e.target.id === "tier-select") {
+    void changeQuotaTier(e.target.value);
+  } else if (e.target.id === "swarm-select") {
+    state.pendingJump = null;
+    state.selectedSwarmId = e.target.value || null;
+    resetSelection();
+    state.viewMode = "worker";
+    void refreshState();
+  } else if (e.target.id === "turn-select") {
+    openWorker(state.selectedWorker, Number(e.target.value), state.activeTab);
+  }
+});
+
+shell.addEventListener("click", e => {
+  const el = e.target.closest("button, [data-worker]");
+  if (!el || el.disabled) return;
+  const d = el.dataset;
+  switch (el.id) {
+    case "btn-retry": case "btn-empty-refresh": case "btn-refresh": return void refreshState();
+    case "btn-live":
+      state.autoRefresh = !state.autoRefresh;
+      render();
+      return schedulePoll();
+    case "btn-kill-all": return void handleKillWorker(null, true);
+    case "btn-kill-selected": return void handleKillWorker(state.selectedWorker);
+    case "btn-load-more-art": return void loadArtifact(state.selectedArtifactId, { append: true });
+    case "btn-toggle-md": state.showRawOutput = !state.showRawOutput; return render();
+    case "btn-toggle-raw": state.showRawEvents = !state.showRawEvents; return render();
+  }
+  if (d.killWorker) return void handleKillWorker(d.killWorker);
+  if (d.topView) {
+    if (state.pendingJump) {
+      stateReqSeq++;
+      state.pendingJump = null;
+      state.selectedSwarmId = state.data?.currentSwarm?.meta?.swarmId ?? null;
+      schedulePoll();
+    }
+    state.topView = d.topView;
+    render();
+    if (d.topView === "swarm" && state.viewMode === "worker") void loadWorkerDetail();
+    return;
+  }
+  if (d.jumpSwarm) {
+    state.pendingJump = { swarmId: d.jumpSwarm, name: d.jumpWorker, turn: Number(d.turn) || null };
+    state.selectedSwarmId = d.jumpSwarm;
+    return void refreshState();
+  }
+  if (d.openWorker || d.openError) return openWorker(d.openWorker || d.openError, Number(d.turn) || null, d.openError ? "stderr" : "output");
+  if (d.openArtifact) {
+    state.viewMode = "artifacts";
+    return void loadArtifact(d.openArtifact);
+  }
+  if (d.viewMode) state.viewMode = d.viewMode;
+  else if (d.tab) state.activeTab = d.tab;
+  else if (d.filter || d.sortIssues != null) {
+    const fleet = state.topView === "fleet";
+    if (d.filter) state[fleet ? "fleetFilter" : "rosterFilter"] = d.filter;
+    else state.issuesFirst = !state.issuesFirst;
+    const list = document.getElementById(fleet ? "fleet-list" : "roster-list");
+    if (list) list.scrollTop = 0;
+  } else {
+    const card = el.closest("[data-worker]");
+    if (card) openWorker(card.dataset.worker);
+    return;
+  }
+  render();
+});
+
+document.getElementById("composer-model")?.addEventListener("change", (e) => {
+  state.selectedComposerModel = e.target.value || "";
+});
 document.getElementById("composer-btn")?.addEventListener("click", () => void submitComposer());
 document.getElementById("composer-input")?.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -1290,35 +1591,30 @@ document.getElementById("composer-input")?.addEventListener("keydown", (e) => {
 });
 
 function createAppInstance(gen) {
-  const inst = new App({ name: "Codex Swarm", version: "0.3.0" }, {});
+  const inst = new App({ name: "Codex Swarm", version: "0.4.0" }, {});
   inst.ontoolinput = ({ arguments: args }) => {
     if (gen !== connectGen) return;
     if (args?.swarmId) {
       stateReqSeq++;
-      detailReqSeq++;
+      state.pendingJump = null;
       state.selectedSwarmId = args.swarmId;
-      state.selectedWorker = null;
-      state.selectedTurn = null;
-      state.workerDetail = null;
-      state.selectedArtifactId = null;
-      state.artifactPages = null;
-      state.confirmKillAllUntil = 0;
+      resetSelection();
     }
   };
   inst.ontoolresult = (result) => {
     if (gen !== connectGen) return;
     stateReqSeq++;
-    detailReqSeq++;
     if (result?.isError) {
       state.error = result?.content?.[0]?.text || "工具调用返回错误";
       render();
+      schedulePoll();
       return;
     }
     if (result?.structuredContent) {
-      ingestState(result.structuredContent, { fromHost: true });
+      ingestState(result.structuredContent);
       render();
       if (state.topView === "swarm" && state.viewMode === "worker" && state.selectedWorker) {
-        void loadWorkerDetail(true);
+        void loadWorkerDetail();
       }
       schedulePoll();
     }

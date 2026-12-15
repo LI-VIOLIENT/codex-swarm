@@ -7,12 +7,15 @@ import {
   readFilePageUtf8,
   resolveArtifact,
 } from "./artifacts.mjs";
+import { QUALITY_PROFILES, WORKER_PRESETS } from "./prompt-presets.mjs";
+import { getQuotaTierConfig, QUOTA_TIERS, setQuotaTier } from "./quota-tiers.mjs";
 import {
   cancelPipeline,
   createPipeline,
   getPipeline,
-  listPipelines,
+  expandFanOutReduce,
   retryPipelineNodes,
+  tickAllSwarmPipelines,
   tickPipeline,
   tickSwarmPipelines,
 } from "./pipeline.mjs";
@@ -26,7 +29,6 @@ import {
   killWorkers,
   listGlobalRunningWorkers,
   listSwarms,
-  listWorkers,
   PLUGIN_ROOT,
   readBoard,
   readWorkerOutput,
@@ -37,7 +39,7 @@ import {
 } from "./swarm-core.mjs";
 
 const SERVER_NAME = "codex-swarm";
-const SERVER_VERSION = "0.3.0";
+const SERVER_VERSION = "0.4.0";
 const APP_URI = "ui://codex-swarm/dashboard.html";
 const APP_MIME_TYPE = "text/html;profile=mcp-app";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
@@ -77,6 +79,21 @@ function formatDuration(startIso, endIso) {
   return `${Math.floor(sec / 60)}m${sec % 60}s`;
 }
 
+function formatQuality(item) {
+  const q = item.quality || item;
+  const verify = item.verifyStatus || q.verifyStatus;
+  const queue = item.queueReason || q.queueReason;
+  return [
+    verify && `verify=${verify}`,
+    q.verifyRevisions && `revisions=${q.verifyRevisions}/${q.maxRevisions}`,
+    q.maxReviewRounds && `review=${q.reviewRounds}/${q.maxReviewRounds}`,
+    q.lastVerdict && `verdict=${q.lastVerdict}`,
+    item.quality && q.status && `gate=${q.status}`,
+    queue && `queued=${queue}`,
+    q.errorCode,
+  ].filter(Boolean).map(part => ` ${part}`).join("");
+}
+
 function formatWorkerRow(w) {
   const dur = formatDuration(w.startedAt, w.finishedAt);
   const tid = w.threadId ? w.threadId.slice(0, 8) : "-";
@@ -85,13 +102,117 @@ function formatWorkerRow(w) {
   const usageStr = w.usage
     ? ` tok=${w.usage.input_tokens || 0}/${w.usage.output_tokens || 0}`
     : "";
-  const summary = w.lastSummary
-    ? `\n    ↳ ${w.lastSummary.replace(/\n/g, " ").slice(0, 220)}`
+  const retry = w.retrying || w.retryCount
+    ? ` ${w.retrying ? "retrying" : "retries"}=${w.retryCount || 0}/${w.retryMax ?? "?"}${w.retryKind ? `(${w.retryKind})` : ""}${w.nextRetryAt ? ` next=${w.nextRetryAt}` : ""}`
+    : "";
+  const stall = w.stall && w.stall.level !== "ok" ? ` stall=${w.stall.level}(${w.stall.silenceSec}s)` : "";
+  const config = [w.reasoningEffort, w.preset, w.qualityProfile].filter(Boolean).join("/");
+  const detail = w.lastSummary || (!w.error && w.latestActivity);
+  const summary = detail
+    ? `\n    ↳ ${detail.replace(/\n/g, " ").slice(0, 220)}`
     : w.error
       ? `\n    ! ${w.error.slice(0, 220)}`
       : "";
-  return `- @${w.name} [${w.status}] role=${w.role} mode=${w.mode} sandbox=${w.sandbox}${wt}${mdl} turn=${w.turnCount} thread=${tid} elapsed=${dur}${usageStr}${summary}`;
+  return `- @${w.name} [${w.status}] role=${w.role} mode=${w.mode} sandbox=${w.sandbox}${wt}${mdl}${config ? ` ${config}` : ""} turn=${w.turnCount} thread=${tid} elapsed=${dur}${retry}${stall}${formatQuality(w)}${usageStr}${summary}`;
 }
+
+function formatNodeRow(n) {
+  const deps = n.dependsOn?.length ? ` deps=[${n.dependsOn.join(",")}]` : "";
+  return `- ${n.id} (@${n.workerName}) [${n.state}]${deps}${n.turn ? ` turn=${n.turn}` : ""}${formatQuality(n)}${n.error ? ` ! ${n.error}` : ""}`;
+}
+
+function formatQuotaStatus({ quotaTier, globalRunningCount, maxConcurrent }) {
+  return `Quota tier: ${quotaTier.id} (cap ${quotaTier.maxConcurrent}) | Global running Codex workers: ${globalRunningCount}/${maxConcurrent}`;
+}
+
+const EFFORT = { type: "string", enum: ["low", "medium", "high", "xhigh", "max", "ultra"] };
+const QUALITY_PROFILE = { type: "string", enum: Object.keys(QUALITY_PROFILES) };
+const QUOTA_TIER = { type: "string", enum: Object.keys(QUOTA_TIERS) };
+const PARALLELISM = { type: "integer", minimum: 1, maximum: 24 };
+const NODE_ID = { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{0,47}$" };
+const QUALITY_FIELDS = {
+  preset: { type: "string", enum: Object.keys(WORKER_PRESETS) },
+  qualityProfile: QUALITY_PROFILE,
+  isolatedContext: { type: "boolean", description: "Exclude peer reports unless explicitly attached." },
+  verdictRequired: { type: "boolean", description: "Require a PASS or REVISE verdict from an audit or judge worker." },
+  verifyCmd: {
+    type: "array", minItems: 1, maxItems: 64, items: { type: "string", maxLength: 8192 },
+    description: "Trusted verification argv executed by the host in the worker checkout, outside the Codex sandbox.",
+  },
+  verifyTimeoutSec: { type: "integer", minimum: 1, maximum: 3600, description: "Verification timeout in seconds (default 300)." },
+  maxRevisions: { type: "integer", minimum: 0, description: "Pipeline verification revisions (tier default or 1 with verifyCmd). Use queueIfBusy for automatic revisions in swarm_spawn." },
+};
+const WORKER_FIELDS = {
+  ...QUALITY_FIELDS,
+  role: { type: "string", description: "Short role label (e.g. 'Code Reviewer', 'Backend Author')." },
+  brief: { type: "string", description: "Clear assignment: what the worker owns, constraints, and what done looks like." },
+  cwd: { type: "string", description: "Working directory override (absolute path)." },
+  mode: {
+    type: "string",
+    enum: ["exec", "review"],
+    description: "'exec' (default) runs codex exec; 'review' runs codex exec review.",
+  },
+  sandbox: {
+    type: "string",
+    enum: ["read-only", "workspace-write", "danger-full-access"],
+    description: "Codex sandbox policy (default 'read-only'; use 'workspace-write' for code editors).",
+  },
+  worktree: {
+    type: "boolean",
+    description: "If true, runs the worker in an isolated Git worktree (defaults to plugin-managed worktree with tracked branch & path).",
+  },
+  worktreeStrategy: {
+    type: "string",
+    enum: ["managed", "codex"],
+    description: "'managed' (default when worktree=true) creates a tracked Git worktree; 'codex' delegates to CLI --worktree.",
+  },
+  fromWorkers: {
+    type: "array",
+    description: "Zero-loss upstream worker reports to pin & attach (bare worker name or { swarmId?, name, turn?, allowFailed? }). Supports cross-swarm lossless handoff.",
+    items: {},
+  },
+  attachArtifacts: {
+    type: "array",
+    description: "Named artifacts from the shared blackboard to pin & attach (artifactId string or { swarmId?, artifactId }).",
+    items: {},
+  },
+  model: {
+    type: "string",
+    description:
+      "Optional Codex model or routing group override (-m), e.g. 'auto/gpt-6.3-astra' (GPT-6.3 Astra · routing group), 'group/cheap-first', 'auto/gpt-6.2-sol', or 'gpt-6.3-astra'. Aliases like 'group/astra6.3' auto-resolve to 'auto/gpt-6.3-astra'.",
+  },
+  reasoningEffort: {
+    ...EFFORT,
+    description: "Optional Codex reasoning effort override.",
+  },
+  profile: { type: "string", description: "Optional Codex config profile (-p)." },
+  addDirs: {
+    type: "array",
+    items: { type: "string" },
+    description: "Additional writable directories (--add-dir).",
+  },
+  reviewTarget: {
+    type: "object",
+    description: "For mode='review': { uncommitted?: true, base?: string, commit?: string, title?: string }.",
+    properties: {
+      uncommitted: { type: "boolean" },
+      base: { type: "string" },
+      commit: { type: "string" },
+      title: { type: "string" },
+    },
+  },
+  skipGitRepoCheck: { type: "boolean", description: "Allow running outside a Git repo (auto-detected if omitted)." },
+};
+const NODE_FIELDS = {
+  ...WORKER_FIELDS,
+  id: NODE_ID,
+  name: { type: "string", description: "Worker name, defaults to id." },
+  dependsOn: { type: "array", items: NODE_ID },
+  inheritReports: { type: "boolean", description: "Attach the accepted turn of each dependency (default true)." },
+  reviewOf: { ...NODE_ID, description: "Gate this author with one independent read-only critic. Adds the author dependency automatically." },
+  maxReviewRounds: { type: "integer", minimum: 1, description: "Total critic rounds including the initial review (tier default or 2)." },
+};
+const NODE_SCHEMA = { type: "object", properties: NODE_FIELDS, required: ["id", "brief"] };
 
 const TOOLS = [
   {
@@ -102,6 +223,10 @@ const TOOLS = [
       type: "object",
       properties: {
         title: { type: "string", description: "Short title for the Codex swarm." },
+        defaultModel: { type: "string", minLength: 1 },
+        defaultReasoningEffort: EFFORT,
+        defaultQualityProfile: QUALITY_PROFILE,
+        quotaTier: { ...QUOTA_TIER, description: "Set reasoning, quality and pipeline defaults for this swarm only. The global concurrency cap still applies." },
         goal: { type: "string", description: "Overall goal shared with all workers." },
         cwd: { type: "string", description: "Default working directory (absolute path) for workers." },
         contextId: { type: "string", description: "Optional conversation/session key to isolate this chat's active swarm from parallel chats." },
@@ -112,7 +237,7 @@ const TOOLS = [
   {
     name: "swarm_spawn",
     description:
-      "Spawn 1 Codex worker, N homogeneous copies (n), or a sharded parallel fan-out group (tasks) in the background. Posts the brief on the shared swarm board and returns immediately unless wait=true.",
+      "Spawn one worker, n copies or a parallel tasks batch. Set queueIfBusy to schedule a durable pipeline with automatic verification revisions. Returns immediately unless wait=true.",
     inputSchema: {
       type: "object",
       properties: {
@@ -123,12 +248,14 @@ const TOOLS = [
           type: "string",
           description: "Lowercase roster name (e.g. 'researcher', 'fixer', 'reviewer'). Becomes <name>-1..k when tasks or n is set.",
         },
-        role: { type: "string", description: "Short role label (e.g. 'Code Reviewer', 'Backend Author')." },
-        brief: { type: "string", description: "Clear assignment: what the worker owns, constraints, and what done looks like." },
+        contextId: { type: "string", description: "Optional conversation/session key for scoped swarm resolution." },
+        ...WORKER_FIELDS,
+        queueIfBusy: { type: "boolean", description: "Schedule as a durable pipeline. Available slots start now. Wait by pipelineId for queued workers and quality gates." },
+        maxParallel: PARALLELISM,
         tasks: {
           type: "array",
           items: { type: "string" },
-          maxItems: 24,
+          minItems: 1, maxItems: 24,
           description: "Optional per-worker slice targets for parallel sharded fan-out (<name>-1..<k>). Hard global cap: 24 concurrent running workers.",
         },
         n: {
@@ -137,60 +264,6 @@ const TOOLS = [
           maximum: 24,
           description: "Optional number of homogeneous worker copies (<name>-1..<n>). Hard global cap: 24 concurrent running workers.",
         },
-        cwd: { type: "string", description: "Working directory override (absolute path)." },
-        mode: {
-          type: "string",
-          enum: ["exec", "review"],
-          description: "'exec' (default) runs codex exec; 'review' runs codex exec review.",
-        },
-        sandbox: {
-          type: "string",
-          enum: ["read-only", "workspace-write", "danger-full-access"],
-          description: "Codex sandbox policy (default 'read-only'; use 'workspace-write' for code editors).",
-        },
-        worktree: {
-          type: "boolean",
-          description: "If true, runs the worker in an isolated Git worktree (defaults to plugin-managed worktree with tracked branch & path).",
-        },
-        worktreeStrategy: {
-          type: "string",
-          enum: ["managed", "codex"],
-          description: "'managed' (default when worktree=true) creates a tracked Git worktree; 'codex' delegates to CLI --worktree.",
-        },
-        fromWorkers: {
-          type: "array",
-          description: "Zero-loss upstream worker reports to pin & attach (bare worker name or { swarmId?, name, turn?, allowFailed? }). Supports cross-swarm lossless handoff.",
-          items: {},
-        },
-        attachArtifacts: {
-          type: "array",
-          description: "Named artifacts from the shared blackboard to pin & attach (artifactId string or { swarmId?, artifactId }).",
-          items: {},
-        },
-        contextId: { type: "string", description: "Optional conversation/session key for scoped swarm resolution." },
-        model: { type: "string", description: "Optional Codex model override (-m)." },
-        reasoningEffort: {
-          type: "string",
-          enum: ["low", "medium", "high", "xhigh"],
-          description: "Optional Codex reasoning effort override.",
-        },
-        profile: { type: "string", description: "Optional Codex config profile (-p)." },
-        addDirs: {
-          type: "array",
-          items: { type: "string" },
-          description: "Additional writable directories (--add-dir).",
-        },
-        reviewTarget: {
-          type: "object",
-          description: "For mode='review': { uncommitted?: true, base?: string, commit?: string, title?: string }.",
-          properties: {
-            uncommitted: { type: "boolean" },
-            base: { type: "string" },
-            commit: { type: "string" },
-            title: { type: "string" },
-          },
-        },
-        skipGitRepoCheck: { type: "boolean", description: "Allow running outside a Git repo (auto-detected if omitted)." },
         wait: { type: "boolean", description: "If true, wait for spawned worker(s) to finish before returning (default false)." },
         timeoutSec: { type: "integer", minimum: 1, maximum: 145, description: "Max wait seconds when wait=true (default 90)." },
       },
@@ -208,6 +281,7 @@ const TOOLS = [
         contextId: { type: "string", description: "Optional conversation/session key for scoped swarm resolution." },
         name: { type: "string", description: "Roster name of the waiting worker." },
         message: { type: "string", description: "Follow-up instructions or feedback." },
+        ...QUALITY_FIELDS,
         fromWorkers: {
           type: "array",
           description: "Optional lossless upstream worker reports to attach to this resumed turn.",
@@ -218,10 +292,13 @@ const TOOLS = [
           description: "Optional blackboard artifacts to attach to this resumed turn.",
           items: {},
         },
-        model: { type: "string", description: "Optional model override for this resumed turn." },
-        reasoningEffort: {
+        model: {
           type: "string",
-          enum: ["low", "medium", "high", "xhigh"],
+          description:
+            "Optional model or routing group override for this resumed turn (e.g. 'auto/gpt-6.3-astra', 'group/cheap-first', 'gpt-6.3-astra').",
+        },
+        reasoningEffort: {
+          ...EFFORT,
           description: "Optional reasoning effort override.",
         },
         wait: { type: "boolean", description: "Wait for this turn to complete before returning (default false)." },
@@ -259,7 +336,18 @@ const TOOLS = [
         mode: {
           type: "string",
           enum: ["all", "any"],
-          description: "'all' (default) waits until every tracked worker finishes; 'any' returns as soon as one finishes.",
+          description:
+            "'all' (default) waits until every tracked worker/node finishes; 'any' waits until at least one currently running worker/node finishes (ignoring already-finished ones by default) for progressive batch reporting.",
+        },
+        settleMs: {
+          type: "integer",
+          minimum: 0,
+          maximum: 10000,
+          description: "Optional micro-batch window in ms for mode='any' (default 1500ms) to coalesce nearly simultaneous completions.",
+        },
+        ignoreAlreadyFinished: {
+          type: "boolean",
+          description: "Ignore workers or pipeline nodes already finished at the start of this wait. Defaults to true for mode='any'.",
         },
         timeoutSec: { type: "integer", minimum: 1, maximum: 145, description: "Max seconds to wait (default 90, max 145)." },
       },
@@ -291,7 +379,7 @@ const TOOLS = [
   {
     name: "swarm_read",
     description:
-      "Read a Codex worker's full final message ('last'), raw JSONL events ('events'), stderr log ('stderr'), or sent prompt ('prompt').",
+      "Read a worker turn's full report, raw events, stderr, prompt, handoff, Git snapshot, verification result or verification logs.",
     inputSchema: {
       type: "object",
       properties: {
@@ -299,8 +387,8 @@ const TOOLS = [
         name: { type: "string", description: "Worker roster name." },
         stream: {
           type: "string",
-          enum: ["last", "events", "stderr", "prompt", "handoff", "git"],
-          description: "Which output stream to read (default 'last'; 'handoff' and 'git' return structured JSON metadata).",
+          enum: ["last", "events", "stderr", "prompt", "handoff", "git", "verify", "verify-stdout", "verify-stderr"],
+          description: "Read a turn's report (default 'last'), logs, verification streams, or structured metadata ('handoff', 'git', 'verify').",
         },
         turn: { type: "integer", minimum: 1, description: "Turn number (defaults to latest turn)." },
         maxChars: { type: "integer", minimum: 500, maximum: 32000, description: "Character cap (default 6000)." },
@@ -326,16 +414,18 @@ const TOOLS = [
   {
     name: "swarm_artifact",
     description:
-      "Manage the swarm's lossless shared artifact blackboard: 'list' all reports/artifacts, 'read' any artifact with UTF-8-safe byte pagination and SHA-256 verification, or 'publish' a shared document/file.",
+      "Manage the swarm's lossless shared artifact blackboard: 'list' all reports/artifacts, 'read' any artifact with UTF-8-safe byte pagination and SHA-256 verification, 'publish' a shared document, or 'merge_check' managed worktrees for overlaps without modifying the repository.",
     inputSchema: {
       type: "object",
       properties: {
         swarmId: { type: "string", description: "Swarm ID (defaults to active swarm)." },
         action: {
           type: "string",
-          enum: ["list", "read", "publish"],
+          enum: ["list", "read", "publish", "merge_check"],
           description: "Operation to perform.",
         },
+        workers: { type: "array", items: { type: "string" }, uniqueItems: true, description: "Managed checkouts for merge_check (defaults to all managed workers)." },
+        emitPatches: { type: "boolean", description: "Publish tracked-file patches during merge_check." },
         artifactId: { type: "string", description: "Artifact ID (for read or publish)." },
         title: { type: "string", description: "Optional human-readable title when publishing." },
         kind: { type: "string", description: "Optional artifact kind (e.g. 'spec', 'report', 'patch', 'evidence')." },
@@ -350,7 +440,7 @@ const TOOLS = [
   {
     name: "swarm_pipeline",
     description:
-      "Create, inspect, cancel, or retry a durable multi-stage Codex DAG pipeline with automatic lossless upstream report inheritance (dependsOn + inheritReports).",
+      "Create, inspect, cancel, or retry a durable multi-stage Codex DAG pipeline with lossless reports, verification and critic revision gates. Create with explicit nodes or fanOut plus optional reduce.",
     inputSchema: {
       type: "object",
       properties: {
@@ -365,11 +455,20 @@ const TOOLS = [
         title: { type: "string", description: "Optional swarm title if auto-creating." },
         goal: { type: "string", description: "Optional swarm goal if auto-creating." },
         cwd: { type: "string", description: "Optional swarm cwd if auto-creating." },
-        nodes: {
-          type: "array",
-          description: "DAG nodes: [{ id, name?, role?, brief, dependsOn?: string[], inheritReports?: boolean, sandbox?, worktree?, model?, reasoningEffort?, cwd?, attachArtifacts? }].",
-          items: { type: "object" },
+        contextId: { type: "string" },
+        maxParallel: PARALLELISM,
+        nodes: { type: "array", minItems: 1, maxItems: 48, items: NODE_SCHEMA, description: "Explicit DAG, mutually exclusive with fanOut and reduce." },
+        fanOut: {
+          type: "object", required: ["prefix", "brief"],
+          description: "Independent candidates named prefix-1 through prefix-N. Supply exactly one of n or tasks. Maximum 48 nodes including reduce.",
+          properties: {
+            ...WORKER_FIELDS,
+            prefix: { type: "string", minLength: 1 },
+            n: { type: "integer", minimum: 1, maximum: 48 },
+            tasks: { type: "array", minItems: 1, maxItems: 48, items: { type: "string", minLength: 1 } },
+          },
         },
+        reduce: { ...NODE_SCHEMA, description: "Optional judge automatically receives all accepted fanOut reports." },
         nodeIds: {
           type: "array",
           items: { type: "string" },
@@ -401,6 +500,16 @@ const TOOLS = [
     },
   },
   // --- App-only tools (visible only to the dashboard UI, hidden from the model) ---
+  {
+    name: "app_set_tier",
+    description: "Save the global quota tier and return the effective settings (app-only).",
+    inputSchema: {
+      type: "object",
+      properties: { tier: QUOTA_TIER },
+      required: ["tier"],
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
   {
     name: "app_get_state",
     description: "Fetch structured Codex Swarm dashboard snapshot (app-only).",
@@ -435,6 +544,7 @@ const TOOLS = [
         swarmId: { type: "string" },
         name: { type: "string" },
         message: { type: "string" },
+        model: { type: "string" },
       },
       required: ["name", "message"],
     },
@@ -485,6 +595,112 @@ const TOOLS = [
   },
 ];
 
+async function waitForPipeline(
+  dataDir,
+  { swarmId, pipelineId, mode = "all", settleMs = null, ignoreAlreadyFinished, timeoutSec, maxTimeoutSec }
+) {
+  const cap = Math.max(1, Number(maxTimeoutSec) || 145);
+  const deadline = Date.now() + Math.max(1, Math.min(Number(timeoutSec) || 90, cap)) * 1000;
+  const effectiveSettleMs =
+    settleMs !== null && settleMs !== undefined
+      ? Math.max(0, Math.min(Number(settleMs) || 0, 10000))
+      : mode === "any"
+        ? 1500
+        : 0;
+  const TERMINAL_STATES = new Set(["succeeded", "failed", "blocked", "cancelled"]);
+  // The first tick may reconcile a receipt and immediately launch a successor.
+  const initial = getPipeline(dataDir, swarmId, pipelineId);
+  const initialActiveIds = new Set(initial.nodes.filter(n => !TERMINAL_STATES.has(n.state)).map(n => n.id));
+  const ignorePrevious = ignoreAlreadyFinished ?? (mode === "any");
+  let settleUntil = null;
+
+  for (;;) {
+    const pipe = tickPipeline(dataDir, swarmId, pipelineId);
+    if (!pipe) throw new Error(`Pipeline "${pipelineId}" not found.`);
+    const finishedIds = pipe.nodes.filter(n => TERMINAL_STATES.has(n.state)).map(n => n.id);
+    const newlyCompletedIds = finishedIds.filter(id => initialActiveIds.has(id));
+    const triggeredIds = ignorePrevious ? newlyCompletedIds : finishedIds;
+    const result = (timedOut, partialBatch) => ({
+      ...pipe, _waitMeta: { timedOut, partialBatch, triggeredIds, newlyCompletedIds },
+    });
+    if (pipe.status !== "running") {
+      return result(false, false);
+    }
+    if (mode === "any" && triggeredIds.length > 0) {
+      if (effectiveSettleMs > 0 && settleUntil === null) {
+        settleUntil = Math.min(deadline, Date.now() + effectiveSettleMs);
+      }
+      if (settleUntil === null || Date.now() >= settleUntil) {
+        return result(false, true);
+      }
+    }
+    if (Date.now() >= deadline) {
+      return result(true, false);
+    }
+    const sleepMs =
+      settleUntil !== null ? Math.max(50, Math.min(500, settleUntil - Date.now())) : 500;
+    await new Promise((resolve) => setTimeout(resolve, sleepMs));
+  }
+}
+
+function stopWorkers(dataDir, args) {
+  let res;
+  try {
+    res = killWorkers(dataDir, args);
+  } catch (err) {
+    // A single unverified target is reported by the core as a refusal,
+    // whereas a bulk request returns it in skippedUnverified.
+    if (args.all || !args.name || !err.message?.startsWith("Refused to signal unverified PID")) throw err;
+    res = { swarm: resolveSwarm(dataDir, args.swarmId), skippedUnverified: [args.name] };
+  }
+  const { killed = [], cancelling = [], skippedUnverified = [] } = res;
+  if (killed.length) tickAllSwarmPipelines(dataDir, { preferredSwarmId: res.swarm.swarmId });
+  const details = [
+    killed.length && `killed=${killed.join(", ")}`,
+    cancelling.length && `cancelling=${cancelling.join(", ")}`,
+    skippedUnverified.length && `skippedUnverified=${skippedUnverified.join(", ")}`,
+  ].filter(Boolean);
+  return {
+    text: `Swarm ${res.swarm.swarmId} — ${details.join(" | ") || "no running workers to stop (finished workers preserved)"}`,
+    structuredContent: { ...res, killed, cancelling, skippedUnverified },
+  };
+}
+
+async function queueSpawn(dataDir, args) {
+  const { name, tasks, n, swarmId, contextId, title, goal, cwd, maxParallel } = args;
+  if (tasks !== undefined && (!Array.isArray(tasks) || !tasks.length || tasks.length > 24)) {
+    throw new Error("tasks must contain 1 to 24 targets.");
+  }
+  if (n !== undefined && (!Number.isInteger(n) || n < 1 || n > 24)) {
+    throw new Error("n must be an integer between 1 and 24.");
+  }
+  if (tasks && n !== undefined) throw new Error("Specify either n or tasks.");
+  const worker = Object.fromEntries(Object.keys(WORKER_FIELDS).filter(k => k in args).map(k => [k, args[k]]));
+  // Match direct spawn's single-worker name and slice naming. Template
+  // candidates are isolated by default, ordinary queued batches are not.
+  const nodes = tasks || n > 1
+    ? expandFanOutReduce({ fanOut: { ...worker, isolatedContext: args.isolatedContext ?? false, prefix: name, n, tasks } })
+    : [{ ...worker, id: name }];
+  const initial = createPipeline(dataDir, { swarmId, contextId, title, goal, cwd, name, maxParallel, nodes });
+  const pipe = args.wait ? await waitForPipeline(dataDir, {
+    swarmId: initial.swarmId, pipelineId: initial.pipelineId, timeoutSec: args.timeoutSec,
+  }) : initial;
+  const started = pipe.nodes.filter(n => n.attempt > 0).length;
+  const queued = pipe.nodes.filter(n => n.state === "ready" || n.state === "pending").length;
+  const timedOut = Boolean(args.wait && pipe.status === "running");
+  return {
+    text: [
+      `Swarm ${pipe.swarmId} pipelineId=${pipe.pipelineId} [${pipe.status}] started=${started} queued=${queued} maxParallel=${pipe.maxParallel}${timedOut ? " [TIMED OUT]" : ""}`,
+      ...pipe.nodes.map(formatNodeRow),
+    ].join("\n"),
+    structuredContent: {
+      swarmId: pipe.swarmId, pipelineId: pipe.pipelineId, status: pipe.status, timedOut,
+      requested: nodes.length, started, queued, maxParallel: pipe.maxParallel, counts: pipe.counts,
+      workers: pipe.nodes.map(n => ({ name: n.workerName, state: n.state, turn: n.turn, error: n.error })),
+    },
+  };
+}
+
 async function executeTool(dataDir, name, args = {}) {
   switch (name) {
     case "swarm_create": {
@@ -492,6 +708,7 @@ async function executeTool(dataDir, name, args = {}) {
       return `Created Codex swarm "${meta.title}"\nswarmId: ${meta.swarmId}\ncwd: ${meta.cwd}${meta.goal ? `\ngoal: ${meta.goal}` : ""}`;
     }
     case "swarm_spawn": {
+      if (args.queueIfBusy === true) return queueSpawn(dataDir, args);
       const { swarm, workers } = spawnWorkers(dataDir, args);
       if (args.wait) {
         const waited = await waitForWorkers(dataDir, {
@@ -527,13 +744,16 @@ async function executeTool(dataDir, name, args = {}) {
       return `Swarm ${swarm.swarmId} — resumed @${worker.name} (turn ${worker.turnCount}, thread=${worker.threadId}) in background.\n${formatWorkerRow(worker)}`;
     }
     case "swarm_status": {
-      const globalRunning = listGlobalRunningWorkers(dataDir);
-      const maxConcurrent = getMaxConcurrent();
       if (args.listAll) {
+        const quotaTier = getQuotaTierConfig(dataDir);
+        const header = formatQuotaStatus({
+          quotaTier, maxConcurrent: getMaxConcurrent(dataDir, quotaTier),
+          globalRunningCount: listGlobalRunningWorkers(dataDir).length,
+        });
         const all = listSwarms(dataDir);
-        if (all.length === 0) return `No Codex swarms found. (Global running: ${globalRunning.length}/${maxConcurrent})`;
+        if (all.length === 0) return `${header}\nNo Codex swarms found.`;
         return [
-          `Global running Codex workers: ${globalRunning.length}/${maxConcurrent}`,
+          header,
           ...all.map(
             (s) =>
               `- ${s.swarmId} "${s.title}" cwd=${s.cwd} workers=${s.workerCount} (running=${s.runningCount}, waiting=${s.waitingCount}, failed=${s.failedCount})`
@@ -541,36 +761,42 @@ async function executeTool(dataDir, name, args = {}) {
         ].join("\n");
       }
       const swarm = resolveSwarm(dataDir, args.swarmId);
-      const workers = listWorkers(dataDir, swarm.swarmId);
+      const state = getDashboardState(dataDir, { swarmId: swarm.swarmId });
+      const workers = state.currentSwarm.workers;
+      const queued = (state.queue || []).filter(entry => entry.swarmId === swarm.swarmId);
       const board = readBoard(dataDir, swarm.swarmId, { limit: 0 });
       const lines = [
+        formatQuotaStatus(state),
         `Swarm: ${swarm.title} (${swarm.swarmId})`,
+        ...(swarm.quotaTier ? [`Swarm quota tier: ${swarm.quotaTier}`] : []),
         `CWD: ${swarm.cwd}`,
         ...(swarm.goal ? [`Goal: ${swarm.goal}`] : []),
-        `Board posts: ${board.length} | Workers: ${workers.length} | Global running: ${globalRunning.length}/${maxConcurrent}`,
+        `Board posts: ${board.length} | Workers: ${workers.length} | Queued: ${queued.length}`,
         "",
         ...(workers.length > 0 ? workers.map(formatWorkerRow) : ["(no workers spawned yet)"]),
+        ...queued.map(q => `- @${q.workerName || q.name} [queued] pipelineId=${q.pipelineId} ${q.queueReason || q.reason || ""}`),
       ];
       return lines.join("\n");
     }
     case "swarm_wait": {
       if (args.pipelineId) {
         const swarm = resolveSwarm(dataDir, args.swarmId);
-        const cap = Math.max(1, Number(args.maxTimeoutSec) || 145);
-        const clamped = Math.max(1, Math.min(Number(args.timeoutSec) || 90, cap));
-        const deadline = Date.now() + clamped * 1000;
-        let pipe = tickPipeline(dataDir, swarm.swarmId, args.pipelineId);
-        while (pipe && pipe.status === "running" && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 500));
-          pipe = tickPipeline(dataDir, swarm.swarmId, args.pipelineId);
-        }
-        if (!pipe) throw new Error(`Pipeline "${args.pipelineId}" not found.`);
+        const pipe = await waitForPipeline(dataDir, { ...args, swarmId: swarm.swarmId });
+        const meta = pipe._waitMeta;
+        const triggered = pipe.nodes.filter(n => meta.triggeredIds.includes(n.id));
+        const batch = args.mode === "any" && triggered.length > 0;
+        const tag = meta.partialBatch
+          ? " [BATCH READY — MORE NODES RUNNING]"
+          : meta.timedOut || pipe.status === "running"
+            ? " [TIMED OUT]"
+            : "";
         const lines = [
-          `Pipeline ${pipe.pipelineId} ("${pipe.name}") [${pipe.status}]${pipe.status === "running" ? " [TIMED OUT]" : ""}:`,
-          ...pipe.nodes.map(
-            (n) =>
-              `- ${n.id} (@${n.workerName}) [${n.state}]${n.dependsOn?.length ? ` deps=[${n.dependsOn.join(",")}]` : ""}${n.turn ? ` turn=${n.turn}` : ""}${n.error ? ` ! ${n.error}` : ""}`
-          ),
+          `Pipeline ${pipe.pipelineId} ("${pipe.name}") [${pipe.status}]${tag}:`,
+          ...(batch ? [`Triggered node(s): ${meta.triggeredIds.join(", ")}`] : []),
+          ...(meta.newlyCompletedIds?.length
+            ? [`Newly completed node(s): ${meta.newlyCompletedIds.join(", ")}`]
+            : []),
+          ...(batch ? triggered : pipe.nodes).map(formatNodeRow),
         ];
         return lines.join("\n");
       }
@@ -580,10 +806,23 @@ async function executeTool(dataDir, name, args = {}) {
       } catch {
         // ignore
       }
-      const lines = [
-        `Swarm ${res.swarm.swarmId} ("${res.swarm.title}") — wait ${res.timedOut ? "TIMED OUT (some workers still running)" : "COMPLETED"}:`,
-        ...res.workers.map(formatWorkerRow),
-      ];
+      const { triggered } = res;
+      const batch = args.mode === "any" && !res.timedOut && triggered.length > 0;
+      const isBatchReady = batch && res.stillRunning.length > 0;
+      const statusTag = res.timedOut
+        ? "TIMED OUT (some workers still running)"
+        : isBatchReady
+          ? `BATCH READY (${triggered.length} ${triggered.length === res.newlyCompleted.length ? "newly " : ""}finished, ${res.stillRunning.length} still running)`
+          : "COMPLETED";
+      const lines = [`Swarm ${res.swarm.swarmId} ("${res.swarm.title}") — wait ${statusTag}:`];
+      if (batch) {
+        lines.push(...triggered.map(formatWorkerRow));
+        if (isBatchReady) {
+          lines.push(`Still running (${res.stillRunning.length}): ${res.stillRunning.map(w => w.name).join(", ")}`);
+        }
+      } else {
+        lines.push(...res.workers.map(formatWorkerRow));
+      }
       return lines.join("\n");
     }
     case "swarm_board": {
@@ -623,6 +862,13 @@ async function executeTool(dataDir, name, args = {}) {
     }
     case "swarm_artifact": {
       const swarm = resolveSwarm(dataDir, args.swarmId);
+      if (args.action === "merge_check") {
+        const { runMergeCheck } = await import("./merge-check.mjs");
+        const report = await runMergeCheck(dataDir, {
+          swarmId: swarm.swarmId, workers: args.workers, emitPatches: args.emitPatches,
+        });
+        return { text: JSON.stringify(report, null, 2), structuredContent: report };
+      }
       if (args.action === "list") {
         const items = listSwarmArtifacts(dataDir, swarm.swarmId);
         if (items.length === 0) return `No artifacts found in swarm ${swarm.swarmId}.`;
@@ -657,6 +903,7 @@ async function executeTool(dataDir, name, args = {}) {
         const page = readFilePageUtf8(art.readablePath, {
           offsetBytes: args.offsetBytes || 0,
           maxBytes: args.maxBytes || 16384,
+          knownSha256: art.object ? art.sha256 : null,
         });
         return {
           text: [
@@ -675,22 +922,16 @@ async function executeTool(dataDir, name, args = {}) {
         const pipe = createPipeline(dataDir, args);
         return [
           `Created pipeline ${pipe.pipelineId} ("${pipe.name}") in swarm ${pipe.swarmId} [${pipe.status}]:`,
-          ...pipe.nodes.map(
-            (n) =>
-              `- ${n.id} (@${n.workerName}) [${n.state}]${n.dependsOn?.length ? ` deps=[${n.dependsOn.join(",")}]` : ""}${n.error ? ` ! ${n.error}` : ""}`
-          ),
+          ...pipe.nodes.map(formatNodeRow),
         ].join("\n");
       }
-      const swarm = resolveSwarm(dataDir, args.swarmId);
+      const swarm = resolveSwarm(dataDir, args.swarmId, null, { contextId: args.contextId });
       if (args.action === "status") {
         if (args.pipelineId) {
           const pipe = tickPipeline(dataDir, swarm.swarmId, args.pipelineId) || getPipeline(dataDir, swarm.swarmId, args.pipelineId);
           return [
             `Pipeline ${pipe.pipelineId} ("${pipe.name}") [${pipe.status}]:`,
-            ...pipe.nodes.map(
-              (n) =>
-                `- ${n.id} (@${n.workerName}) [${n.state}]${n.dependsOn?.length ? ` deps=[${n.dependsOn.join(",")}]` : ""}${n.turn ? ` turn=${n.turn}` : ""}${n.error ? ` ! ${n.error}` : ""}`
-            ),
+            ...pipe.nodes.map(formatNodeRow),
           ].join("\n");
         }
         const pipes = tickSwarmPipelines(dataDir, swarm.swarmId);
@@ -716,13 +957,8 @@ async function executeTool(dataDir, name, args = {}) {
       }
       throw new Error(`Unsupported swarm_pipeline action: ${args.action}`);
     }
-    case "swarm_kill": {
-      const res = killWorkers(dataDir, args);
-      if (res.killed.length === 0) {
-        return `Swarm ${res.swarm.swarmId} — no running workers to stop (finished workers preserved).`;
-      }
-      return `Swarm ${res.swarm.swarmId} — stopped running worker(s): ${res.killed.join(", ")}`;
-    }
+    case "swarm_kill":
+      return stopWorkers(dataDir, args);
     case "swarm_dashboard": {
       const state = getDashboardState(dataDir, { swarmId: args.swarmId });
       const cur = state.currentSwarm;
@@ -742,6 +978,15 @@ async function executeTool(dataDir, name, args = {}) {
       return {
         text: summaryLines.join("\n"),
         structuredContent: state,
+      };
+    }
+    case "app_set_tier": {
+      const quotaTier = setQuotaTier(dataDir, args.tier);
+      const maxConcurrent = getMaxConcurrent(dataDir, quotaTier);
+      const saved = quotaTier.source === "env" ? `Saved ${quotaTier.savedTier}. CODEX_SWARM_TIER overrides settings. ` : "";
+      return {
+        text: `${saved}Quota tier: ${quotaTier.id} (cap ${maxConcurrent})`,
+        structuredContent: { quotaTier, maxConcurrent },
       };
     }
     case "app_get_state": {
@@ -767,23 +1012,19 @@ async function executeTool(dataDir, name, args = {}) {
         swarmId: args.swarmId,
         name: args.name,
         message: args.message,
+        ...(args.model ? { model: args.model } : {}),
       });
       return {
         text: `Resumed @${res.worker.name} (turn ${res.worker.turnCount})`,
         structuredContent: res,
       };
     }
-    case "app_kill_worker": {
-      const res = killWorkers(dataDir, {
+    case "app_kill_worker":
+      return stopWorkers(dataDir, {
         swarmId: args.swarmId,
         name: args.name,
         all: Boolean(args.all),
       });
-      return {
-        text: res.killed.length ? `Stopped: ${res.killed.join(", ")}` : "No running workers to stop",
-        structuredContent: res,
-      };
-    }
     case "app_post_board": {
       const swarm = resolveSwarm(dataDir, args.swarmId);
       const entry = appendBoardPost(dataDir, swarm.swarmId, {
@@ -803,6 +1044,7 @@ async function executeTool(dataDir, name, args = {}) {
       const page = readFilePageUtf8(art.readablePath, {
         offsetBytes: args.offsetBytes || 0,
         maxBytes: args.maxBytes || 24576,
+        knownSha256: art.object ? art.sha256 : null,
       });
       return {
         text: `Artifact ${art.artifactId}`,
@@ -1033,7 +1275,7 @@ function startMcpServer(dataDir) {
 
 // --- CLI Mode (--cli <tool> [json-args | --stdin | --file <path>]) ---
 async function runCli(dataDir, args) {
-  const cmd = args[0];
+  const cmd = args[0] === "set_tier" ? "app_set_tier" : args[0];
   if (!cmd || cmd === "--help" || cmd === "-h") {
     console.log(
       [
@@ -1042,6 +1284,7 @@ async function runCli(dataDir, args) {
         "  node mcp-server.mjs --cli <tool_name> '<json_args>'",
         "  node mcp-server.mjs --cli <tool_name> --stdin <<'EOF' ... EOF",
         "  node mcp-server.mjs --cli <tool_name> --file args.json",
+        "  node mcp-server.mjs --cli set_tier '{\"tier\":\"pro200\"}'",
         "",
         "Tools:",
         ...TOOLS.map((t) => `  - ${t.name}: ${t.description}`),
@@ -1057,6 +1300,8 @@ async function runCli(dataDir, args) {
     parsedArgs = raw ? JSON.parse(raw) : {};
   } else if (rest[0] === "--file" && rest[1]) {
     parsedArgs = JSON.parse(fs.readFileSync(path.resolve(rest[1]), "utf8"));
+  } else if (cmd === "app_set_tier" && rest.length === 1 && !rest[0].trimStart().startsWith("{")) {
+    parsedArgs = { tier: rest[0] };
   } else if (rest[0]) {
     parsedArgs = JSON.parse(rest.join(" "));
   }

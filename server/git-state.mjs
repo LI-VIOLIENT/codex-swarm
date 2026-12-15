@@ -9,13 +9,13 @@ function nowIso() {
 
 function runGit(cwd, args, timeout = 4000) {
   try {
-    const res = spawnSync("git", args, {
+    const res = spawnSync("git", ["--no-optional-locks", ...args], {
       cwd,
       encoding: "utf8",
       timeout,
-      maxBuffer: 2 * 1024 * 1024,
+      maxBuffer: 16 * 1024 * 1024,
     });
-    return { ok: res.status === 0, stdout: res.stdout || "", stderr: res.stderr || "" };
+    return { ok: !res.error && res.status === 0, stdout: res.stdout || "", stderr: res.error?.message || res.stderr || "" };
   } catch (err) {
     return { ok: false, stdout: "", stderr: err instanceof Error ? err.message : String(err) };
   }
@@ -23,7 +23,37 @@ function runGit(cwd, args, timeout = 4000) {
 
 export function getGitRepoRoot(cwd) {
   const res = runGit(cwd, ["rev-parse", "--show-toplevel"]);
-  return res.ok ? res.stdout.trim() : null;
+  return res.ok ? res.stdout.replace(/\r?\n$/, "") : null;
+}
+
+function commonDir(root) {
+  const result = runGit(root, ["rev-parse", "--git-common-dir"]);
+  if (!result.ok) throw new Error(`Cannot determine Git common directory for ${root}.`);
+  return fs.realpathSync(path.resolve(root, result.stdout.replace(/\r?\n$/, "")));
+}
+
+function previousBaseCommit(workerDir, worktreeRoot) {
+  const metaFile = path.join(workerDir, "meta.json");
+  if (!fs.existsSync(metaFile)) return null;
+  const meta = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+  let workspace = meta.workspace;
+  // The scheduler may already have replaced meta with a fresh reservation.
+  if (!workspace?.baseCommit && meta.status === "starting" && meta.turnCount > 1) {
+    const spec = path.join(workerDir, `turn-${meta.turnCount - 1}.spec.json`);
+    if (fs.existsSync(spec)) workspace = JSON.parse(fs.readFileSync(spec, "utf8")).workspace;
+  }
+  if (workspace?.provider !== "managed" || workspace.worktreeRoot !== worktreeRoot) return null;
+  return workspace.baseCommit || null;
+}
+
+function worktreeCwd(root, relSubdir) {
+  const cwd = path.join(root, relSubdir);
+  if (!fs.existsSync(cwd)) return root;
+  const relative = path.relative(fs.realpathSync(root), fs.realpathSync(cwd));
+  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error(`Managed working directory leaves the worktree: ${cwd}`);
+  }
+  return cwd;
 }
 
 /**
@@ -31,6 +61,10 @@ export function getGitRepoRoot(cwd) {
  * so the user's primary repo stays completely clean of untracked worktree folders.
  */
 export function prepareManagedWorktree({ dataDir, swarmId, name, baseCwd }) {
+  if (typeof swarmId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(swarmId) ||
+      typeof name !== "string" || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(name)) {
+    throw new Error("Invalid managed worktree swarmId or worker name.");
+  }
   const repoRoot = getGitRepoRoot(baseCwd);
   if (!repoRoot) {
     throw new Error(`Cannot create managed worktree: "${baseCwd}" is not inside a Git repository.`);
@@ -40,31 +74,36 @@ export function prepareManagedWorktree({ dataDir, swarmId, name, baseCwd }) {
     throw new Error(`Cannot create managed worktree: repository "${repoRoot}" has no HEAD commit.`);
   }
   const baseCommit = baseHead.stdout.trim();
-  const relSubdir = path.relative(repoRoot, path.resolve(baseCwd));
+  const relSubdir = path.relative(fs.realpathSync(repoRoot), fs.realpathSync(baseCwd));
 
-  const worktreesBase = path.join(dataDir || os.tmpdir(), "worktrees", swarmId);
+  const worktreesBase = path.resolve(dataDir || os.tmpdir(), "worktrees", swarmId);
   fs.mkdirSync(worktreesBase, { recursive: true });
   const worktreeRoot = path.join(worktreesBase, name);
   const safeSuffix = swarmId.replace(/[^a-zA-Z0-9_-]/g, "").slice(-10);
   const branch = `swarm/${safeSuffix}/${name}`;
 
   if (fs.existsSync(worktreeRoot)) {
-    // Reuse existing verified worktree if it already points to the right repo
     const existingRoot = getGitRepoRoot(worktreeRoot);
-    if (existingRoot) {
-      const actualCwd = relSubdir ? path.join(worktreeRoot, relSubdir) : worktreeRoot;
-      return {
-        provider: "managed",
-        resolution: "verified",
-        repoRoot,
-        worktreeRoot,
-        requestedCwd: path.resolve(baseCwd),
-        actualCwd: fs.existsSync(actualCwd) ? actualCwd : worktreeRoot,
-        branch,
-        baseCommit,
-      };
+    if (!existingRoot || fs.lstatSync(worktreeRoot).isSymbolicLink() ||
+        fs.realpathSync(existingRoot) !== fs.realpathSync(worktreeRoot) ||
+        fs.realpathSync(existingRoot) === fs.realpathSync(repoRoot) ||
+        commonDir(existingRoot) !== commonDir(repoRoot)) {
+      throw new Error(`Managed worktree root or Git common directory does not match the requested repository: ${worktreeRoot}`);
     }
-    throw new Error(`Managed worktree path already exists and is not a git worktree: ${worktreeRoot}`);
+    // A retry can reuse a checkout after the primary branch has advanced.
+    const workerDir = path.join(dataDir || os.tmpdir(), "swarms", swarmId, "workers", name);
+    const ref = runGit(worktreeRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    return {
+      provider: "managed",
+      resolution: "verified",
+      repoRoot,
+      worktreeRoot,
+      requestedCwd: path.resolve(baseCwd),
+      actualCwd: worktreeCwd(worktreeRoot, relSubdir),
+      branch: ref.ok ? ref.stdout.trim() : null,
+      detached: !ref.ok,
+      baseCommit: previousBaseCommit(workerDir, worktreeRoot) || baseCommit,
+    };
   }
 
   // Create worktree with a fresh branch rooted at HEAD (or fallback to detached if branch exists)
@@ -78,14 +117,13 @@ export function prepareManagedWorktree({ dataDir, swarmId, name, baseCwd }) {
     throw new Error(`git worktree add failed: ${addRes.stderr.trim() || addRes.stdout.trim()}`);
   }
 
-  const actualCwd = relSubdir ? path.join(worktreeRoot, relSubdir) : worktreeRoot;
   return {
     provider: "managed",
     resolution: "verified",
     repoRoot,
     worktreeRoot,
     requestedCwd: path.resolve(baseCwd),
-    actualCwd: fs.existsSync(actualCwd) ? actualCwd : worktreeRoot,
+    actualCwd: worktreeCwd(worktreeRoot, relSubdir),
     branch: detached ? null : branch,
     detached,
     baseCommit,
@@ -107,6 +145,8 @@ export function captureGitSnapshot(
       requestedCwd: requestedCwd || actualCwd,
       actualCwd,
       isGit: false,
+      statusKnown: false,
+      filesTruncated: false,
       capturedAt: nowIso(),
     };
   }
@@ -120,6 +160,8 @@ export function captureGitSnapshot(
       requestedCwd: requestedCwd || actualCwd,
       actualCwd,
       isGit: false,
+      statusKnown: false,
+      filesTruncated: false,
       capturedAt: nowIso(),
     };
   }
@@ -131,61 +173,91 @@ export function captureGitSnapshot(
   const detached = !branch && Boolean(headCommit);
 
   // Parse porcelain v2 (-z) for exact file states without quoting bugs
-  const statusRes = runGit(actualCwd, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
+  const statusRes = runGit(repoRoot, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
+  let statusKnown = statusRes.ok;
   let staged = 0;
   let unstaged = 0;
   let untracked = 0;
   let conflicted = 0;
   const files = [];
+  const paths = new Set();
+  function record(status, filePath, oldPath = null) {
+    if (!filePath) {
+      statusKnown = false;
+      return;
+    }
+    if (!paths.has(filePath) && files.length < 100) {
+      files.push(oldPath ? { status, path: filePath, oldPath } : { status, path: filePath });
+    }
+    paths.add(filePath);
+    if (oldPath) record("source", oldPath);
+  }
 
   if (statusRes.ok && statusRes.stdout) {
     const entries = statusRes.stdout.split("\0");
     for (let i = 0; i < entries.length; i++) {
       const e = entries[i];
       if (!e) continue;
-      if (e.startsWith("1 ")) {
-        // 1 XY sub mH mI mW hH hI path
+      if (e.startsWith("1 ") || e.startsWith("2 ")) {
+        // Rename/copy records include a score and a second NUL-delimited path.
+        const renamed = e.startsWith("2 ");
         const parts = e.split(" ");
         const xy = parts[1] || "..";
-        const filePath = parts.slice(8).join(" ");
+        const filePath = parts.slice(renamed ? 9 : 8).join(" ");
         if (xy[0] !== ".") staged++;
         if (xy[1] !== ".") unstaged++;
-        if (files.length < 100) files.push({ status: xy, path: filePath });
-      } else if (e.startsWith("2 ")) {
-        // Rename/copy entry consumes next NUL-separated origPath
-        const parts = e.split(" ");
-        const xy = parts[1] || "..";
-        const filePath = parts.slice(9).join(" ");
-        i++; // skip origPath
-        if (xy[0] !== ".") staged++;
-        if (xy[1] !== ".") unstaged++;
-        if (files.length < 100) files.push({ status: xy, path: filePath });
+        record(xy, filePath, renamed ? entries[++i] : null);
       } else if (e.startsWith("u ")) {
         const parts = e.split(" ");
         const filePath = parts.slice(10).join(" ");
         conflicted++;
-        if (files.length < 100) files.push({ status: "UU", path: filePath });
+        record("UU", filePath);
       } else if (e.startsWith("? ")) {
         const filePath = e.slice(2);
         untracked++;
-        if (files.length < 100) files.push({ status: "??", path: filePath });
+        record("??", filePath);
       }
     }
   }
 
-  // Compute insertions/deletions against baseCommit (if committed) or HEAD (working tree)
+  // Count both legs, even if a later working-tree edit undoes a committed edit.
+  // Keep dirty status independent from the set of committed paths.
   let insertions = 0;
   let deletions = 0;
-  const diffTarget = baseCommit && headCommit && baseCommit !== headCommit ? [baseCommit, "HEAD"] : ["HEAD"];
-  const numstat = runGit(actualCwd, ["diff", "--numstat", ...diffTarget]);
-  if (numstat.ok && numstat.stdout) {
-    for (const line of numstat.stdout.split(/\r?\n/)) {
-      const m = line.match(/^(\d+)\t(\d+)\t/);
-      if (m) {
-        insertions += Number.parseInt(m[1], 10);
-        deletions += Number.parseInt(m[2], 10);
-      }
+  const commitsAhead = Boolean(baseCommit && headCommit && baseCommit !== headCommit);
+  function countDiff(targets, committed = false) {
+    const diff = runGit(repoRoot, [
+      "diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", ...targets, "--",
+    ]);
+    if (!diff.ok) {
+      statusKnown = false;
+      return;
     }
+    const entries = diff.stdout.split("\0");
+    for (let i = 0; i < entries.length - 1; i++) {
+      const match = /^(\d+|-)\t(\d+|-)\t(.*)$/s.exec(entries[i]);
+      if (!match) {
+        statusKnown = false;
+        return;
+      }
+      insertions += Number(match[1]) || 0;
+      deletions += Number(match[2]) || 0;
+      // Under -z a rename has an empty name followed by the old and new paths.
+      const oldPath = match[3] ? null : entries[++i];
+      const filePath = match[3] || entries[++i];
+      if (committed) record("committed", filePath, oldPath);
+    }
+  }
+  if (commitsAhead) {
+    if (/^[a-f0-9]{4,64}$/i.test(baseCommit)) countDiff([baseCommit, headCommit], true);
+    else statusKnown = false;
+  }
+  if (headCommit) countDiff([headCommit]);
+  else {
+    // Unborn branch, with no HEAD to compare against.
+    countDiff(["--cached"]);
+    countDiff([]);
+    if (baseCommit || !branch) statusKnown = false;
   }
 
   return {
@@ -200,7 +272,8 @@ export function captureGitSnapshot(
     detached,
     baseCommit: baseCommit || headCommit,
     headCommit,
-    commitsAhead: baseCommit && headCommit && baseCommit !== headCommit,
+    commitsAhead,
+    statusKnown,
     dirty: staged + unstaged + untracked + conflicted > 0,
     counts: {
       staged,
@@ -209,9 +282,10 @@ export function captureGitSnapshot(
       conflicted,
       insertions,
       deletions,
-      totalFiles: files.length,
+      totalFiles: paths.size,
     },
     files,
+    filesTruncated: paths.size > files.length,
     capturedAt: nowIso(),
   };
 }

@@ -21,9 +21,14 @@ import {
   getDataDir,
   isExpectedWorkerProcess,
   killWorkers,
+  listAvailableModels,
+  normalizeModelSelection,
+  parseWorkerEvents,
   readBoard,
   resolveSwarm,
   selectBoardPostsForWorker,
+  spawnSingleWorker,
+  waitForWorkers,
   workerDir,
   writeJsonAtomic,
 } from "../server/swarm-core.mjs";
@@ -176,7 +181,199 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
   assert.ok(Array.isArray(ds.fleet));
   console.log("PASS 8: dashboard state & fleet structure");
 
-  console.log("=== ALL 8 SMOKE TESTS PASSED ===");
+  // 9. Automatic retry on upstream quota limit / 502 transient errors (fresh_exec + mid-turn auto-resume + non-retryable fail-fast)
+  const retryLogDir = path.join(tmpRoot, "retry-logs");
+  fs.mkdirSync(retryLogDir, { recursive: true });
+  const retryCodex = path.join(tmpRoot, "retry-codex.mjs");
+  fs.writeFileSync(
+    retryCodex,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+const logDir = ${JSON.stringify(retryLogDir)};
+const args = process.argv.slice(2);
+const outFile = args.includes("-o") ? args[args.indexOf("-o") + 1] : null;
+const prompt = fs.readFileSync(0, "utf8");
+const isResume = args[0] === "exec" && args[1] === "resume";
+const tag = prompt.includes("EARLY_QUOTA")
+  ? "early"
+  : prompt.includes("MID_QUOTA") || (isResume && args.includes("01a27099-0000-0000-0000-000000000777"))
+    ? "mid"
+    : "nonretry";
+const tagFile = path.join(logDir, tag + ".jsonl");
+fs.appendFileSync(tagFile, JSON.stringify({ tag, isResume, args }) + "\\n", "utf8");
+const countForTag = fs.readFileSync(tagFile, "utf8").trim().split("\\n").filter(Boolean).length;
+
+if (tag === "early") {
+  console.log(JSON.stringify({ type: "thread.started", thread_id: "01a27099-0000-0000-0000-000000000666" }));
+  if (countForTag === 1) {
+    console.log(JSON.stringify({ type: "error", message: "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro)" }));
+    console.log(JSON.stringify({ type: "turn.failed", error: { message: "You’ve hit your usage limit." } }));
+    process.exit(1);
+  }
+  if (outFile) fs.writeFileSync(outFile, "EARLY_RETRY_RECOVERED\\n", "utf8");
+  console.log(JSON.stringify({ type: "item.completed", item: { id: "m1", type: "agent_message", phase: "final_answer", text: "EARLY_RETRY_RECOVERED" } }));
+  console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 12, output_tokens: 4 } }));
+  process.exit(0);
+}
+
+if (tag === "mid") {
+  console.log(JSON.stringify({ type: "thread.started", thread_id: "01a27099-0000-0000-0000-000000000777" }));
+  if (countForTag === 1) {
+    console.log(JSON.stringify({ type: "item.completed", item: { id: "c1", type: "command_execution", command: "echo hi", exit_code: 0, status: "completed" } }));
+    console.log(JSON.stringify({ type: "error", message: "Reconnecting... 2/5 (stream disconnected before completion: ChatGPT: Post \\"https://chatgpt.com/backend-api/codex/responses\\": EOF (502: you can retry your request))" }));
+    console.log(JSON.stringify({ type: "turn.failed", error: { message: "You’ve hit your usage limit." } }));
+    process.exit(1);
+  }
+  if (!isResume) process.exit(3);
+  if (outFile) fs.writeFileSync(outFile, "MID_RESUME_RECOVERED\\n", "utf8");
+  console.log(JSON.stringify({ type: "item.completed", item: { id: "m2", type: "agent_message", phase: "final_answer", text: "MID_RESUME_RECOVERED" } }));
+  console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 20, output_tokens: 6 } }));
+  process.exit(0);
+}
+
+console.log(JSON.stringify({ type: "error", message: "Invalid CLI argument: unknown flag" }));
+process.exit(2);
+`,
+    { mode: 0o755 }
+  );
+
+  process.env.CODEX_BIN = retryCodex;
+  process.env.CODEX_SWARM_RETRY_BASE_MS = "50";
+
+  spawnSingleWorker(dir, { swarmId: swA.swarmId, name: "retry-early", brief: "EARLY_QUOTA" });
+  spawnSingleWorker(dir, { swarmId: swA.swarmId, name: "retry-mid", brief: "MID_QUOTA" });
+  spawnSingleWorker(dir, { swarmId: swA.swarmId, name: "no-retry", brief: "NON_RETRYABLE" });
+
+  const waited = await waitForWorkers(dir, {
+    swarmId: swA.swarmId,
+    names: ["retry-early", "retry-mid", "no-retry"],
+    timeoutSec: 15,
+  });
+  assert.equal(waited.timedOut, false);
+  const wMap = Object.fromEntries(waited.workers.map((w) => [w.name, w]));
+
+  assert.equal(wMap["retry-early"].status, "waiting");
+  assert.equal(wMap["retry-early"].retryCount, 1);
+  assert.equal(wMap["retry-early"].error, null);
+  assert.ok(wMap["retry-early"].lastSummary.includes("EARLY_RETRY_RECOVERED"));
+
+  assert.equal(wMap["retry-mid"].status, "waiting");
+  assert.equal(wMap["retry-mid"].retryCount, 1);
+  assert.equal(wMap["retry-mid"].error, null);
+  assert.ok(wMap["retry-mid"].lastSummary.includes("MID_RESUME_RECOVERED"));
+  const parsedMid = parseWorkerEvents(wMap["retry-mid"].eventsFile);
+  assert.ok(parsedMid.timeline.some((e) => e.label.includes("Auto-retry 1/3 (quota)")));
+
+  assert.equal(wMap["no-retry"].status, "failed");
+  assert.equal(wMap["no-retry"].retryCount, 0);
+
+  const readCalls = (tag) =>
+    fs
+      .readFileSync(path.join(retryLogDir, `${tag}.jsonl`), "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+  const earlyCalls = readCalls("early");
+  const midCalls = readCalls("mid");
+  const nonRetryCalls = readCalls("nonretry");
+  assert.equal(earlyCalls.length, 2);
+  assert.equal(earlyCalls[1].isResume, false, "early quota failure before progress should retry via fresh exec");
+  assert.equal(midCalls.length, 2);
+  assert.equal(midCalls[1].isResume, true, "mid-turn quota failure after progress should retry via exec resume");
+  assert.equal(nonRetryCalls.length, 1, "non-retryable failure must not retry");
+  console.log("PASS 9: automatic quota/502 retry (fresh_exec + mid-turn resume + fail-fast)");
+
+  // 10. Routing group model catalog discovery & alias normalization (auto/gpt-6.3-astra)
+  const fakeCodexHome = path.join(tmpRoot, "codex-home");
+  fs.mkdirSync(fakeCodexHome, { recursive: true });
+  const fakeCatalog = path.join(fakeCodexHome, "magpie-desktop-models.json");
+  fs.writeFileSync(
+    fakeCatalog,
+    JSON.stringify({
+      models: [
+        { slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra", visibility: "list" },
+        { slug: "group/cheap-first", display_name: "便宜优先 · routing group", visibility: "list" },
+        { slug: "auto/gpt-6.3-astra", display_name: "GPT-6.3 Astra · routing group", visibility: "list" },
+        { slug: "codex/gpt-6.3-astra", display_name: "Hidden", visibility: "hide" },
+      ],
+    })
+  );
+  fs.writeFileSync(
+    path.join(fakeCodexHome, "config.toml"),
+    `model = "gpt-6.3-astra"\nmodel_catalog_json = "${fakeCatalog}"\n`
+  );
+  const avail = listAvailableModels({ codexHome: fakeCodexHome });
+  assert.equal(avail.models[0].slug, "auto/gpt-6.3-astra", "auto/gpt-6.3-astra routing group should be surfaced first");
+  assert.equal(avail.models.some((m) => m.slug === "codex/gpt-6.3-astra"), false, "hidden models must be excluded");
+  assert.equal(normalizeModelSelection("auto/gpt-6.3-astra", { codexHome: fakeCodexHome }), "auto/gpt-6.3-astra");
+  assert.equal(normalizeModelSelection("group/astra6.3", { codexHome: fakeCodexHome }), "auto/gpt-6.3-astra");
+  assert.equal(normalizeModelSelection("group/gpt-6.3-astra", { codexHome: fakeCodexHome }), "auto/gpt-6.3-astra");
+  assert.equal(normalizeModelSelection("custom/my-model", { codexHome: fakeCodexHome }), "custom/my-model");
+
+  // Exact custom slug in catalog takes precedence over alias table
+  const customCatalog = path.join(fakeCodexHome, "custom-models.json");
+  fs.writeFileSync(
+    customCatalog,
+    JSON.stringify({
+      models: [
+        { slug: "group/astra6.3", display_name: "Custom Astra 6.3 Group", visibility: "list" },
+        { slug: "auto/gpt-6.3-astra", display_name: "GPT-6.3 Astra · routing group", visibility: "list" },
+      ],
+    })
+  );
+  fs.writeFileSync(
+    path.join(fakeCodexHome, "config.toml"),
+    `model = "gpt-6.3-astra"\nmodel_catalog_json = "${customCatalog}"\n`
+  );
+  assert.equal(normalizeModelSelection("group/astra6.3", { codexHome: fakeCodexHome }), "group/astra6.3");
+
+  // End-to-end spawn passes normalized -m auto/gpt-6.3-astra to Codex CLI
+  const prevCodexHome = process.env.CODEX_HOME;
+  fs.writeFileSync(
+    path.join(fakeCodexHome, "config.toml"),
+    `model = "gpt-6.3-astra"\nmodel_catalog_json = "${fakeCatalog}"\n`
+  );
+  process.env.CODEX_HOME = fakeCodexHome;
+  const modelArgFile = path.join(tmpRoot, "captured-model-args.json");
+  const modelEchoCodex = path.join(tmpRoot, "model-echo-codex.mjs");
+  fs.writeFileSync(
+    modelEchoCodex,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+const args = process.argv.slice(2);
+const outFile = args.includes("-o") ? args[args.indexOf("-o") + 1] : null;
+fs.writeFileSync(${JSON.stringify(modelArgFile)}, JSON.stringify(args));
+console.log(JSON.stringify({ type: "thread.started", thread_id: "01a27099-0000-0000-0000-000000000888" }));
+if (outFile) fs.writeFileSync(outFile, "MODEL_OK\\n", "utf8");
+console.log(JSON.stringify({ type: "item.completed", item: { id: "m1", type: "agent_message", phase: "final_answer", text: "MODEL_OK" } }));
+console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 5, output_tokens: 2 } }));
+`,
+    { mode: 0o755 }
+  );
+  process.env.CODEX_BIN = modelEchoCodex;
+  try {
+    const { worker: mw } = spawnSingleWorker(dir, {
+      swarmId: swA.swarmId,
+      name: "astra-group-w",
+      brief: "Test routing group model",
+      model: "group/astra6.3",
+    });
+    assert.equal(mw.model, "auto/gpt-6.3-astra");
+    const mwWait = await waitForWorkers(dir, { swarmId: swA.swarmId, names: ["astra-group-w"], timeoutSec: 10 });
+    assert.equal(mwWait.workers[0].status, "waiting");
+    const capturedArgs = JSON.parse(fs.readFileSync(modelArgFile, "utf8"));
+    const mIdx = capturedArgs.indexOf("-m");
+    assert.ok(mIdx !== -1 && capturedArgs[mIdx + 1] === "auto/gpt-6.3-astra");
+  } finally {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+  }
+  console.log("PASS 10: routing-group model discovery, alias normalization & E2E -m passthrough");
+
+  console.log("=== ALL 10 SMOKE TESTS PASSED ===");
 } finally {
+  delete process.env.CODEX_SWARM_RETRY_BASE_MS;
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }
