@@ -13,6 +13,7 @@ For Codex delegation, second opinions, reviews or parallel agents, use the `code
   Use one worker for an atomic task, `tasks` for distinct slices and `n` for independent alternatives.
   Pass the same `contextId` to `swarm_create`, `swarm_dashboard`, `swarm_status`, `swarm_board` and `swarm_read` to follow the active swarm in one conversation. Use explicit `swarmId` for targeted actions.
   Prefer `isolatedContext: true` for independent slices to keep peer reports out of worker prompts.
+  Pass `pure: true` on `swarm_spawn` / pipeline nodes (or `defaultPure: true` on `swarm_create`, or `CODEX_SWARM_PURE=1`) to launch clean zero-memory Codex workers (`--ephemeral --ignore-user-config --ignore-rules --disable hooks --disable memories --disable plugins`). Pure workers skip `$CODEX_HOME/config.toml` routing groups (omit `model` or use a direct model slug) and cannot be manually resumed via `swarm_send`.
   Use `queueIfBusy: true` on `swarm_spawn` for overflow and `maxParallel` to bound one pipeline.
 - **Choose reasoning depth.** Honor user overrides. Prefer `model: "auto/gpt-6.3-astra"` (routing group).
   Every quota tier and preset defaults to `reasoningEffort: "medium"` for the best overall balance of capability and speed. Reserve explicit `high` or `xhigh` for difficult diagnosis, high-risk audits or complex architecture decisions. Reserve `exhaustive` for critical decisions.

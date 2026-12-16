@@ -287,6 +287,7 @@ export function recordTurnTelemetry(dataDir, { spec, meta, receipt, runtime, com
       worktree: Boolean(spec.worktree || spec.workspace?.provider === "managed" || meta?.worktreePath),
       autoWorktree: Boolean(tMeta.autoWorktree || meta?.autoWorktree),
       allowSharedCheckout: Boolean(tMeta.allowSharedCheckout),
+      pure: Boolean(spec.pure ?? tMeta.pure ?? meta?.pure),
       isolatedContext: Boolean(spec.isolatedContext),
       hasVerifyCmd: Array.isArray(spec.verifyCmd) && spec.verifyCmd.length > 0,
       verdictRequired: Boolean(spec.verdictRequired),
@@ -474,6 +475,7 @@ export function backfillHistoricalTelemetry(dataDir) {
           sandbox: spec.sandbox || meta.sandbox || null,
           worktree: Boolean(spec.worktree || meta.worktree || meta.worktreePath),
           autoWorktree: Boolean(tMeta.autoWorktree || meta.autoWorktree),
+          pure: Boolean(spec.pure ?? tMeta.pure ?? meta.pure),
           isolatedContext: Boolean(spec.isolatedContext ?? meta.isolatedContext),
           hasVerifyCmd: Array.isArray(spec.verifyCmd) && spec.verifyCmd.length > 0,
           verdictRequired: Boolean(spec.verdictRequired ?? meta.verdictRequired),
@@ -688,6 +690,7 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
   const origins = countBy(turns, (t) => t.dispatchOrigin);
   const worktreeCount = turns.filter((t) => t.worktree).length;
   const autoWorktreeCount = turns.filter((t) => t.autoWorktree).length;
+  const pureCount = turns.filter((t) => t.pure).length;
   const isolatedCount = turns.filter((t) => t.isolatedContext).length;
   const verifyCount = turns.filter((t) => t.hasVerifyCmd).length;
 
@@ -762,6 +765,7 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
       origins,
       worktreeTurns: worktreeCount,
       autoWorktreeTurns: autoWorktreeCount,
+      pureTurns: pureCount,
       isolatedTurns: isolatedCount,
       verifyCmdTurns: verifyCount,
     },
@@ -785,7 +789,7 @@ export function formatTelemetrySummary(s) {
     `- Latency: compute=${(s.latencyMs.totalWorkerSec / 3600).toFixed(2)}h | p50=${sec(s.latencyMs.durationP50)} p90=${sec(s.latencyMs.durationP90)} p95=${sec(s.latencyMs.durationP95)} max=${sec(s.latencyMs.durationMax)} | coldStart p50=${sec(s.latencyMs.coldStartP50)} | queueDelay p50=${sec(s.latencyMs.queueDelayP50)}`,
     `- Tokens: in=${s.tokens.inputTokens.toLocaleString()} (cache=${s.tokens.cacheHitRate != null ? `${(s.tokens.cacheHitRate * 100).toFixed(2)}%` : "—"}, uncached=${s.tokens.uncachedInputTokens.toLocaleString()}) out=${s.tokens.outputTokens.toLocaleString()}`,
     `- Hygiene: startupRituals=${s.hygiene.startupRitualTurns} (${pct(s.hygiene.startupRitualTurns, s.counts.turns)}), interactiveHangs=${s.hygiene.interactiveHangTurns}, stalls=${s.hygiene.stallTurns}, deferredBoard=${s.hygiene.deferredBoardTurns}`,
-    `- Adoption: efforts=${JSON.stringify(s.adoption.efforts)} | sandboxes=${JSON.stringify(s.adoption.sandboxes)} | worktree=${s.adoption.worktreeTurns} (auto=${s.adoption.autoWorktreeTurns}) | isolated=${s.adoption.isolatedTurns} | verifyCmd=${s.adoption.verifyCmdTurns}`,
+    `- Adoption: efforts=${JSON.stringify(s.adoption.efforts)} | sandboxes=${JSON.stringify(s.adoption.sandboxes)} | worktree=${s.adoption.worktreeTurns} (auto=${s.adoption.autoWorktreeTurns}) | pure=${s.adoption.pureTurns} | isolated=${s.adoption.isolatedTurns} | verifyCmd=${s.adoption.verifyCmdTurns}`,
     `- Ops: dashboardSelection=${JSON.stringify(s.ops.dashboardSelectionSources)} | tools=${JSON.stringify(s.ops.byTool)}`,
     `- Disk: total=${mb(s.disk.totalBytes)} | rawEvents=${mb(s.disk.rawEventsBytes)} (${s.disk.rawEventsFiles} files) | gzEvents=${mb(s.disk.gzEventsBytes)} (${s.disk.gzEventsFiles} files)`,
   ];

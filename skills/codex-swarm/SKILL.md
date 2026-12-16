@@ -74,6 +74,16 @@ Honor user choices. Replace `pro200` with the selected tier. The alias `group/as
 
 Choose `qualityProfile: "deep"` for substantive work or `"exhaustive"` for critical decisions. Without a configured value, the compatibility defaults are `preset: "default"` and `qualityProfile: "standard"`. `role` is a display label. `preset` guides the work, `profile` selects a CLI configuration and `sandbox` controls worker permissions.
 
+### Pure zero-memory workers (`pure: true`)
+
+Pass `pure: true` on `swarm_spawn` or pipeline nodes — or `defaultPure: true` on `swarm_create` (or env `CODEX_SWARM_PURE=1`) — to launch a clean, zero-memory Codex session using the official flags:
+
+`codex exec --ephemeral --ignore-user-config --ignore-rules --disable hooks --disable memories --disable plugins`
+
+- Zero `claude-mem` memories, zero hooks, zero plugins, zero user `config.toml` / `.rules` injection.
+- Because `--ignore-user-config` skips `$CODEX_HOME/config.toml`, routing-group models (`auto/*`, `group/*`) and `-p <profile>` are incompatible with `pure: true`: omit `model` to use Codex's default direct model, or specify a direct model slug. (Any routing-group `swarm.defaultModel` is automatically ignored for pure workers.)
+- Because `--ephemeral` does not persist rollouts to disk, pure workers cannot be manually resumed via `swarm_send` (`canResume: false`). Transient retries and pipeline revision/review loops automatically run fresh ephemeral turns in the same checkout/worktree.
+
 ## Dispatch and queue
 
 Use `swarm_spawn` with a shared brief and `tasks` for distinct slices. Use `n` instead for copies of one assignment. Prefer `isolatedContext: true` for independent slices to exclude peer reports from their prompts. Give each group a unique lowercase name. For different roles, permissions or dependencies, use separate calls or explicit pipeline nodes.

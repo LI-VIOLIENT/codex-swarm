@@ -95,7 +95,16 @@ export function classifyRetryableFailure(message, { usedAutoResume = false } = {
   return { retryable: false, reason: null };
 }
 
-function buildCodexArgs(spec) {
+export const PURE_CODEX_FLAGS = Object.freeze([
+  "--ephemeral",
+  "--ignore-user-config",
+  "--ignore-rules",
+  "--disable", "hooks",
+  "--disable", "memories",
+  "--disable", "plugins",
+]);
+
+export function buildCodexArgs(spec) {
   const args = [];
   if (spec.action === "resume") {
     args.push("exec", "resume", "--json", "-o", spec.lastMessageFile);
@@ -109,7 +118,9 @@ function buildCodexArgs(spec) {
   }
 
   if (spec.action === "review") {
-    args.push("exec", "review", "--json", "-o", spec.lastMessageFile);
+    args.push("exec", "review");
+    if (spec.pure) args.push(...PURE_CODEX_FLAGS);
+    args.push("--json", "-o", spec.lastMessageFile);
     if (spec.model) args.push("-m", spec.model);
     if (spec.reasoningEffort) {
       args.push("-c", `model_reasoning_effort=${spec.reasoningEffort}`);
@@ -128,14 +139,16 @@ function buildCodexArgs(spec) {
   }
 
   // Default: exec
-  args.push("exec", "--json", "-o", spec.lastMessageFile, "-C", spec.cwd);
+  args.push("exec");
+  if (spec.pure) args.push(...PURE_CODEX_FLAGS);
+  args.push("--json", "-o", spec.lastMessageFile, "-C", spec.cwd);
   if (spec.sandbox) args.push("-s", spec.sandbox);
   if (spec.worktree) args.push("--worktree");
   if (spec.model) args.push("-m", spec.model);
   if (spec.reasoningEffort) {
     args.push("-c", `model_reasoning_effort=${spec.reasoningEffort}`);
   }
-  if (spec.profile) args.push("-p", spec.profile);
+  if (spec.profile && !spec.pure) args.push("-p", spec.profile);
   if (Array.isArray(spec.addDirs)) {
     for (const d of spec.addDirs) {
       if (d) args.push("--add-dir", d);
@@ -380,9 +393,9 @@ async function executeTurn(spec, runtime) {
     if (runtime.checkCancel()) return res;
     update({ ...stats, ...progress, codexPid: null, heartbeatAt: nowIso() });
     if (res.ok || res.deliveryError || res.spawnErr || res.signal || !classification.retryable || attempt >= stats.retryMax) return res;
-    // Only this attempt's progress justifies an automatic resume. Preserve
-    // explicit follow-up context even when an automatic resume would fall back.
-    const resume = spec.action === "resume" || (spec.action === "exec" && res.threadId && res.progressItems > 0 &&
+    // Only this attempt's progress justifies an automatic resume. Ephemeral pure
+    // runs do not persist rollouts to disk, so always retry via fresh_exec.
+    const resume = spec.action === "resume" || (spec.action === "exec" && !spec.pure && res.threadId && res.progressItems > 0 &&
       classification.reason !== "resume_fallback");
     const strategy = spec.action === "review" ? "review" : resume ? "resume" : "fresh_exec";
     attemptSpec = resume ? { ...spec, action: "resume", threadId: stats.threadId } : spec;

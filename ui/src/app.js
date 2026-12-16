@@ -576,7 +576,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 function canResumeWorker(w) {
-  if (!w || (state.selectedTurn && state.selectedTurn !== w.turnCount)) return false;
+  if (!w || w.pure || (state.selectedTurn && state.selectedTurn !== w.turnCount)) return false;
   if (w.canResume === false || workerStatus(w) === "cancelling") return false;
   // Only legacy snapshots lack an explicit decision.
   return w.status === "paused" || w.canResume === true || (w.canResume == null && w.status === "waiting" && Boolean(w.threadId));
@@ -979,6 +979,7 @@ function renderFleetView(data) {
         <span class="status-dot st-${esc(workerStatus(f))}"></span>
         <strong class="wc-name">@${esc(f.name)}</strong>
         ${statusBadge(workerStatus(f))}
+        ${f.pure ? `<span class="badge b-pure" title="纯净零记忆模式 (--ephemeral --ignore-user-config --ignore-rules --disable hooks/memories/plugins)">纯净</span>` : ""}
         <span class="spacer"></span>
         <span class="muted">T${esc(f.turnCount)} · ${esc(fmtDuration(f.startedAt, f.finishedAt))} · ${esc(f.commandCount ?? 0)} cmd</span>
       </span>
@@ -1094,6 +1095,7 @@ function renderRoster(swarm) {
             <button type="button" class="wc-name" title="@${esc(w.name)}">@${esc(w.name)}</button>
             ${statusBadge(status)}
             ${w.mode === "review" ? `<span class="badge b-warn">review</span>` : ""}
+            ${w.pure ? `<span class="badge b-pure" title="纯净零记忆模式 (--ephemeral --ignore-user-config --ignore-rules --disable hooks/memories/plugins)">纯净</span>` : ""}
             ${w.worktree ? `<span class="badge b-neutral">${w.autoWorktree ? "auto-worktree" : "worktree"}</span>` : ""}
             <span class="spacer"></span>
             ${
@@ -1331,7 +1333,8 @@ function renderWorkerDetail(swarm) {
   const running = activeTurn === turnCount && isRunningStatus(status);
   const gate = gateInfo(w);
   const resumeBlocked = !historical && !stopping && w.canResume === false;
-  const protectedTurn = resumeBlocked && (w.resumeBlockedReason === "PIPELINE_OWNED" ||
+  const pureEphemeral = Boolean(w.pure || w.resumeBlockedReason === "PURE_EPHEMERAL");
+  const protectedTurn = resumeBlocked && !pureEphemeral && (w.resumeBlockedReason === "PIPELINE_OWNED" ||
     gate.phase === "awaiting_review" || gate.phase === "verifying" || gate.verify === "running" ||
     gate.revising || (running && gate.reviewOf));
   const live = running && !w.retrying && w.verifyStatus !== "running";
@@ -1484,6 +1487,7 @@ function renderWorkerDetail(swarm) {
         ${historical ? `<span class="badge b-neutral">历史 T${activeTurn} ${esc(detail?.handoff?.outcome ? statusLabel(detail.handoff.outcome) : "")}</span>` : `
         ${statusBadge(status)}
         <span class="badge b-neutral">${esc(w.sandbox || "read-only")}</span>
+        ${w.pure ? `<span class="badge b-pure" title="纯净零记忆模式 (--ephemeral --ignore-user-config --ignore-rules --disable hooks/memories/plugins)">纯净</span>` : ""}
         ${w.workspace?.branch ? `<span class="badge b-warn">${esc(w.workspace.branch)}</span>` : ""}
         ${w.threadId ? `<span class="chip" title="Codex Thread ID">${esc(w.threadId.slice(0, 10))}</span>` : ""}
         ${workerSignals(w)}`}
@@ -1497,7 +1501,8 @@ function renderWorkerDetail(swarm) {
         }
       </div>
       ${protectedTurn ? `<div class="gate-notice" role="status">此 worker 处于活动质量门禁或评审保护中，暂时无法发送追问。</div>` : ""}
-      ${resumeBlocked && !protectedTurn && status === "waiting" ? `<div class="gate-notice" role="status">此 worker 暂时无法续跑，请检查质量门禁、评审状态和工作区。</div>` : ""}
+      ${!historical && !stopping && pureEphemeral && !running ? `<div class="gate-notice" role="status">此 worker 运行在纯净零记忆模式（--ephemeral），会话不落盘，不支持 resume 追问。</div>` : ""}
+      ${resumeBlocked && !protectedTurn && !pureEphemeral && status === "waiting" ? `<div class="gate-notice" role="status">此 worker 暂时无法续跑，请检查质量门禁、评审状态和工作区。</div>` : ""}
       ${stopping ? `<div class="gate-notice" role="status">已请求停止，等待确认进程退出。</div>` : ""}
       <div class="tab-row">
         <button class="tab ${state.activeTab === "output" ? "active" : ""}" type="button" data-tab="output">产出与进展</button>

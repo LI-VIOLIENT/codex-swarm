@@ -9,6 +9,7 @@ import {
   listGlobalRunningWorkers,
   readJsonSafe,
   reconcileWorker,
+  resolvePureMode,
   resolveSwarm,
   sendToWorker,
   spawnWorkers,
@@ -145,7 +146,7 @@ function normalizeNode(n) {
   for (const field of ["dependsOn", "fromWorkers", "attachArtifacts", "addDirs"]) {
     if (n[field] != null && !Array.isArray(n[field])) throw new Error(`${n.id}.${field} must be an array.`);
   }
-  for (const field of ["isolatedContext", "skipGitRepoCheck", "verdictRequired", "allowSharedCheckout"]) {
+  for (const field of ["isolatedContext", "skipGitRepoCheck", "verdictRequired", "allowSharedCheckout", "pure"]) {
     if (n[field] != null && typeof n[field] !== "boolean") throw new Error(`${n.id}.${field} must be boolean.`);
   }
   if (n.cwd != null && typeof n.cwd !== "string") throw new Error(`${n.id}.cwd must be a string.`);
@@ -170,6 +171,7 @@ function normalizeNode(n) {
     allowSharedCheckout: n.allowSharedCheckout ?? false,
     worktree: Boolean(n.worktree), worktreeStrategy: n.worktreeStrategy || (n.worktree ? "managed" : null),
     model: n.model || null, reasoningEffort: n.reasoningEffort || null, profile: n.profile || null,
+    pure: n.pure ?? null,
     addDirs: n.addDirs || [], reviewTarget: n.reviewTarget || null, skipGitRepoCheck: n.skipGitRepoCheck,
     preset, qualityProfile: n.qualityProfile == null ? null : validateQualityProfile(n.qualityProfile),
     isolatedContext: n.isolatedContext ?? false, verdictRequired, verifyCmd,
@@ -516,7 +518,7 @@ function reconcileExecution(ctx, node) {
   succeed(node);
 }
 
-function dispatchOptions(ctx, node) {
+function dispatchOptions(ctx, node, { useSpawn = false } = {}) {
   const { swarmId, pipeline, byId } = ctx;
   const fromWorkers = [...(node.fromWorkers || [])];
   const attachArtifacts = [...(node.attachArtifacts || [])];
@@ -549,18 +551,18 @@ function dispatchOptions(ctx, node) {
     fromWorkers.unshift({ swarmId, name: critic.workerName, turn: node.lastCriticTurn });
     message += `\n\nRead the full critique by @${critic.workerName} turn ${node.lastCriticTurn}. Address each finding and provide verification evidence.`;
   }
-  const { role, sliceTarget, mode, sandbox, worktree, worktreeStrategy, model, reasoningEffort, profile,
+  const { role, sliceTarget, mode, sandbox, worktree, worktreeStrategy, model, reasoningEffort, profile, pure,
     addDirs, reviewTarget, skipGitRepoCheck, preset, qualityProfile, isolatedContext, verdictRequired,
     verifyCmd, verifyTimeoutSec, maxRevisions, dispatchId } = node;
   return {
     swarmId, name: node.workerName, role, sliceTarget, cwd, mode, sandbox, worktree, worktreeStrategy,
     autoWorktree: node.autoWorktree === true, allowSharedCheckout: node.allowSharedCheckout === true,
-    model, reasoningEffort, profile, addDirs, reviewTarget, skipGitRepoCheck, preset, qualityProfile,
+    model, reasoningEffort, profile, ...(pure !== null && pure !== undefined ? { pure } : {}), addDirs, reviewTarget, skipGitRepoCheck, preset, qualityProfile,
     isolatedContext, verdictRequired, verifyCmd, verifyTimeoutSec, maxRevisions, fromWorkers, attachArtifacts,
     gatedCandidate: Boolean(verifyCmd || node.reviewerId || node.reviewOf || node.verdictRequired),
     expectedTurn: node.expectedTurn,
     dispatchId, pipelineRef: { pipelineId: pipeline.pipelineId, nodeId: node.id, attempt: (node.attempt || 0) + 1, dispatchId },
-    ...(node.nextAction === "spawn" ? { brief: message } : { message }),
+    ...(useSpawn ? { brief: message } : { message }),
   };
 }
 
@@ -625,10 +627,12 @@ function retryReason(err) {
 
 function dispatch(ctx, node, isolate) {
   const { dataDir, swarmId } = ctx;
+  const swarm = resolveSwarm(dataDir, swarmId);
   const previous = readJsonSafe(path.join(workerDir(dataDir, swarmId, node.workerName), "meta.json"));
+  const nodePure = resolvePureMode({ explicit: node.pure, previous, swarm });
   node.nextAction ||= "spawn";
   if (node.nextAction === "retry") {
-    node.nextAction = previous?.status === "waiting" || (previous?.status === "paused" && previous.threadId)
+    node.nextAction = (!nodePure && (previous?.status === "waiting" || (previous?.status === "paused" && previous.threadId)))
       ? "resume" : "spawn";
     if (isolate && node.nextAction === "spawn") useManagedWorktree(node);
   }
@@ -636,15 +640,16 @@ function dispatch(ctx, node, isolate) {
       previous.pipelineRef?.pipelineId !== ctx.pipeline.pipelineId || previous.pipelineRef?.nodeId !== node.id)) {
     return fail(node, "EXECUTION_MISMATCH", "Worker advanced outside this pipeline. Cannot resume the pinned turn.");
   }
+  const useSpawn = node.nextAction === "spawn" || nodePure;
   node.dispatchId = crypto.randomUUID();
   node.reservationId = null;
   node.expectedTurn = previous ? (previous.turnCount || 1) + 1 : 1;
-  const options = dispatchOptions(ctx, node);
+  const options = dispatchOptions(ctx, node, { useSpawn });
   transition(node, "dispatching", node.nextAction);
   savePipeline(ctx.file, ctx.pipeline);
   let worker;
   try {
-    worker = node.nextAction === "spawn" ? spawnWorkers(dataDir, options).workers[0] : sendToWorker(dataDir, options).worker;
+    worker = useSpawn ? spawnWorkers(dataDir, options).workers[0] : sendToWorker(dataDir, options).worker;
   } catch (err) {
     const reason = retryReason(err);
     if (reason) {

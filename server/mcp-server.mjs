@@ -115,6 +115,7 @@ function formatWorkerRow(w) {
   const dur = formatDuration(w.startedAt, w.finishedAt);
   const tid = w.threadId ? w.threadId.slice(0, 8) : "-";
   const wt = w.worktree ? " worktree" : "";
+  const pureTag = w.pure ? " pure" : "";
   const mdl = w.model ? ` model=${w.model}` : "";
   const usageStr = w.usage
     ? ` tok=${w.usage.input_tokens || 0}/${w.usage.output_tokens || 0}`
@@ -130,7 +131,7 @@ function formatWorkerRow(w) {
     : w.error
       ? `\n    ! ${w.error.slice(0, 220)}`
       : "";
-  return `- @${w.name} [${w.status}] role=${w.role} mode=${w.mode} sandbox=${w.sandbox}${wt}${mdl}${config ? ` ${config}` : ""} turn=${w.turnCount} thread=${tid} elapsed=${dur}${retry}${stall}${formatQuality(w)}${usageStr}${summary}`;
+  return `- @${w.name} [${w.status}] role=${w.role} mode=${w.mode} sandbox=${w.sandbox}${wt}${pureTag}${mdl}${config ? ` ${config}` : ""} turn=${w.turnCount} thread=${tid} elapsed=${dur}${retry}${stall}${formatQuality(w)}${usageStr}${summary}`;
 }
 
 function formatNodeRow(n) {
@@ -209,6 +210,11 @@ const WORKER_FIELDS = {
     description: "Optional Codex reasoning effort override (default medium).",
   },
   profile: { type: "string", description: "Optional Codex config profile (-p)." },
+  pure: {
+    type: "boolean",
+    description:
+      "Launch a clean zero-memory Codex session (--ephemeral --ignore-user-config --ignore-rules --disable hooks --disable memories --disable plugins). Ephemeral sessions cannot be resumed via swarm_send and skip routing-group config.",
+  },
   addDirs: {
     type: "array",
     items: { type: "string" },
@@ -253,6 +259,10 @@ const TOOLS = [
         defaultModel: { type: "string", minLength: 1 },
         defaultReasoningEffort: EFFORT,
         defaultQualityProfile: QUALITY_PROFILE,
+        defaultPure: {
+          type: "boolean",
+          description: "Default workers in this swarm to clean zero-memory Codex sessions (--ephemeral --ignore-user-config --ignore-rules --disable hooks/memories/plugins).",
+        },
         quotaTier: { ...QUOTA_TIER, description: "Set reasoning, quality and pipeline defaults for this swarm only. The global concurrency cap still applies." },
         goal: { type: "string", description: "Overall goal shared with all workers." },
         cwd: { type: "string", description: "Default working directory (absolute path) for workers." },
@@ -815,7 +825,7 @@ async function executeTool(dataDir, name, args = {}) {
   switch (name) {
     case "swarm_create": {
       const meta = createSwarm(dataDir, args);
-      return `Created Codex swarm "${meta.title}"\nswarmId: ${meta.swarmId}\ncwd: ${meta.cwd}${meta.goal ? `\ngoal: ${meta.goal}` : ""}`;
+      return `Created Codex swarm "${meta.title}"\nswarmId: ${meta.swarmId}\ncwd: ${meta.cwd}${meta.defaultPure ? "\ndefaultPure: true (zero-memory)" : ""}${meta.goal ? `\ngoal: ${meta.goal}` : ""}`;
     }
     case "swarm_spawn": {
       if (args.allowSharedCheckout !== undefined && typeof args.allowSharedCheckout !== "boolean") {
@@ -902,6 +912,7 @@ async function executeTool(dataDir, name, args = {}) {
         formatQuotaStatus(state),
         `Swarm: ${swarm.title} (${swarm.swarmId})`,
         ...(swarm.quotaTier ? [`Swarm quota tier: ${swarm.quotaTier}`] : []),
+        ...(swarm.defaultPure ? ["Default mode: pure (zero-memory)"] : []),
         `CWD: ${swarm.cwd}`,
         ...(!args.compact && swarm.goal ? [`Goal: ${swarm.goal}`] : []),
         `Board posts: ${board.length} | Workers: ${workers.length} | Queued: ${queued.length}`,

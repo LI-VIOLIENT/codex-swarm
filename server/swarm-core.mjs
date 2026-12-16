@@ -224,11 +224,49 @@ export function normalizeModelSelection(model, { codexHome } = {}) {
   return [...MODEL_ALIAS_TARGETS.values()].find((slug) => slug === lower) || trimmed;
 }
 
+export function isRoutingGroupModel(model) {
+  if (typeof model !== "string") return false;
+  const trimmed = model.trim();
+  return /^(?:auto|group)\//i.test(trimmed);
+}
+
+export function envPureDefault() {
+  const raw = process.env.CODEX_SWARM_PURE;
+  if (raw === undefined) return false;
+  return ["1", "true", "yes", "on"].includes(String(raw).trim().toLowerCase());
+}
+
+export function resolvePureMode({ explicit, previous, swarm } = {}) {
+  if (explicit !== undefined && explicit !== null) {
+    if (typeof explicit !== "boolean") throw new Error("pure must be a boolean.");
+    return explicit;
+  }
+  if (typeof previous?.pure === "boolean") return previous.pure;
+  if (typeof swarm?.defaultPure === "boolean") return swarm.defaultPure;
+  return envPureDefault();
+}
+
 export function resolveExecutionOptions({ explicit = {}, previous = {}, swarm = {}, preset = "default" } = {}) {
-  const requestedModel = explicit.model || previous.requestedModel || previous.model || swarm.defaultModel || null;
+  const pure = resolvePureMode({ explicit: explicit.pure, previous, swarm });
+  const explicitModel = explicit.model || null;
+  let requestedModel = explicitModel || previous.requestedModel || previous.model || swarm.defaultModel || null;
+  let model = normalizeModelSelection(explicitModel || previous.model || requestedModel);
+  if (pure) {
+    if (explicitModel && isRoutingGroupModel(model)) {
+      throw new Error(
+        `Routing group model "${model}" cannot be used with pure=true (--ignore-user-config disables $CODEX_HOME/config.toml). Omit model to use the default direct model or pass a direct model slug.`
+      );
+    }
+    // Never inherit an incompatible routing-group swarm.defaultModel into a pure worker.
+    if (!explicitModel && isRoutingGroupModel(model)) {
+      requestedModel = null;
+      model = null;
+    }
+  }
   return {
+    pure,
     requestedModel,
-    model: normalizeModelSelection(explicit.model || previous.model || requestedModel),
+    model,
     reasoningEffort: explicit.reasoningEffort || previous.reasoningEffort || swarm.defaultReasoningEffort || "medium",
     qualityProfile: validateQualityProfile(explicit.qualityProfile ?? previous.qualityProfile ?? swarm.defaultQualityProfile),
     preset: validatePreset(explicit.preset ?? previous.preset ?? preset),
@@ -529,8 +567,11 @@ export function setActiveSwarmId(dataDir, swarmId, contextId = null, cwd = null)
 }
 
 export function createSwarm(dataDir, {
-  title, goal, cwd, contextId = null, defaultModel = null, defaultReasoningEffort = null, defaultQualityProfile = null, quotaTier,
+  title, goal, cwd, contextId = null, defaultModel = null, defaultReasoningEffort = null, defaultQualityProfile = null, defaultPure, quotaTier,
 }) {
+  if (defaultPure !== undefined && typeof defaultPure !== "boolean") {
+    throw new Error("defaultPure must be a boolean.");
+  }
   if (quotaTier !== undefined) {
     quotaTier = normalizeQuotaTier(quotaTier);
     const tier = QUOTA_TIERS[quotaTier];
@@ -548,6 +589,7 @@ export function createSwarm(dataDir, {
   const meta = {
     schemaVersion: 3,
     ...(quotaTier !== undefined ? { quotaTier } : {}),
+    ...(defaultPure !== undefined ? { defaultPure } : {}),
     defaultModel,
     defaultReasoningEffort: defaultReasoningEffort || "medium",
     defaultQualityProfile,
@@ -1115,7 +1157,9 @@ function prepareTurn(dataDir, swarm, slot, brief, codexBin, isResume) {
   const { meta } = slot;
   const { name, swarmId, turnCount: turn, sliceTarget, attachments } = meta;
   const workspace = !isResume && meta.worktreeStrategy === "managed"
-    ? prepareManagedWorktree({ dataDir, swarmId, name, baseCwd: meta.requestedCwd })
+    ? (meta.workspace?.provider === "managed" && meta.workspace?.worktreeRoot && fs.existsSync(meta.workspace.worktreeRoot)
+      ? meta.workspace
+      : prepareManagedWorktree({ dataDir, swarmId, name, baseCwd: meta.requestedCwd }))
     : meta.workspace;
   const cwd = workspace?.actualCwd || meta.cwd;
   if (!fs.existsSync(cwd)) throw new Error(`Worker cwd does not exist: ${cwd}`);
@@ -1159,6 +1203,7 @@ function prepareTurn(dataDir, swarm, slot, brief, codexBin, isResume) {
       dispatchOrigin: meta.dispatchOrigin || (isResume ? "resume" : meta.pipelineRef ? "pipeline" : "direct_spawn"),
       autoWorktree: Boolean(meta.autoWorktree),
       allowSharedCheckout: Boolean(meta.allowSharedCheckout),
+      pure: Boolean(meta.pure),
       briefBytes: Buffer.byteLength(brief || "", "utf8"),
       promptBytes: Buffer.byteLength(prompt + "\n", "utf8"),
       boardPostsInjected: delivery.selected.length,
@@ -1168,7 +1213,7 @@ function prepareTurn(dataDir, swarm, slot, brief, codexBin, isResume) {
       attachmentBytes: attachments.reduce((sum, a) => sum + (a.bytes || 0), 0),
     },
   };
-  for (const key of ["requestedCwd", "sandbox", "model", "requestedModel", "reasoningEffort", "profile", "addDirs",
+  for (const key of ["requestedCwd", "sandbox", "model", "requestedModel", "reasoningEffort", "profile", "pure", "addDirs",
     "reviewTarget", "skipGitRepoCheck", "pipelineRef", "dispatchId", "preset", "qualityProfile", "isolatedContext",
     "verdictRequired", "gatedCandidate", "verifyCmd", "verifyTimeoutSec", "maxRevisions", "lastMessageFile", "eventsFile", "stderrFile",
     "handoffFile", "gitFile"]) spec[key] = meta[key];
@@ -1232,15 +1277,34 @@ export function spawnWorkers(dataDir, opts) {
   }));
   for (const item of plan) validateWorkerName(item.name);
   // Auto-creation itself writes a board post, so validate even before resolveSwarm.
+  if (opts.pure !== undefined && opts.pure !== null && typeof opts.pure !== "boolean") {
+    throw new Error("pure must be a boolean.");
+  }
+  if (opts.defaultPure !== undefined && typeof opts.defaultPure !== "boolean") {
+    throw new Error("defaultPure must be a boolean.");
+  }
+  if (opts.pure === true) {
+    if (opts.profile) throw new Error("Cannot combine pure=true (--ignore-user-config) with profile (-p).");
+    if (opts.model && isRoutingGroupModel(normalizeModelSelection(opts.model))) {
+      const normalized = normalizeModelSelection(opts.model);
+      throw new Error(
+        `Routing group model "${normalized}" cannot be used with pure=true (--ignore-user-config disables $CODEX_HOME/config.toml). Omit model to use the default direct model or pass a direct model slug.`
+      );
+    }
+  }
   buildWorkerContract(opts);
   validateVerifyCmd(opts.verifyCmd);
   validateVerifyTimeout(opts.verifyTimeoutSec ?? 300);
   if (opts.expectedTurn != null && size !== 1) throw new Error("expectedTurn requires a single worker.");
   const swarm = resolveSwarm(dataDir, opts.swarmId, {
     title: opts.title || "Codex Swarm", goal: opts.goal || "", cwd: opts.cwd || process.cwd(), contextId: opts.contextId,
+    ...(opts.defaultPure !== undefined ? { defaultPure: opts.defaultPure } : {}),
   }, { contextId: opts.contextId });
   const { swarmId } = swarm;
   const execution = turnOptions(opts, {}, swarm);
+  if (execution.pure && opts.profile) {
+    throw new Error("Cannot combine pure=true (--ignore-user-config) with profile (-p).");
+  }
   const cwd = path.resolve(opts.cwd || swarm.cwd);
   if (!fs.existsSync(cwd)) throw new Error(`Worker cwd does not exist: ${cwd}`);
   const worktree = Boolean(opts.worktree);
@@ -1277,21 +1341,32 @@ export function spawnWorkers(dataDir, opts) {
       for (const item of plan) {
         const previous = reconcileWorker(dataDir, swarmId, item.name, { mutate: true });
         if (activeWorker(previous)) throw new Error(`Worker "${item.name}" is already running.`);
-        const retryPaused = previous?.status === "paused" && !previous.threadId &&
+        const samePipelineNextTurn = Boolean(
+          previous &&
           !isPidAlive(previous.runnerPid) && !isPidAlive(previous.codexPid) &&
           opts.expectedTurn === previous.turnCount + 1 && opts.pipelineRef?.pipelineId && opts.pipelineRef.nodeId &&
-          previous.pipelineRef?.pipelineId === opts.pipelineRef.pipelineId && previous.pipelineRef.nodeId === opts.pipelineRef.nodeId;
-        if (previous?.status === "waiting" || (previous?.status === "paused" && !retryPaused)) {
+          previous.pipelineRef?.pipelineId === opts.pipelineRef.pipelineId && previous.pipelineRef.nodeId === opts.pipelineRef.nodeId
+        );
+        const retryPaused = previous?.status === "paused" && (!previous.threadId || previous.pure) && samePipelineNextTurn;
+        const purePipelineRevise = previous?.status === "waiting" && Boolean(previous.pure && execution.pure) && samePipelineNextTurn;
+        if ((previous?.status === "waiting" && !purePipelineRevise) || (previous?.status === "paused" && !retryPaused)) {
           throw new Error(`Worker "${item.name}" already exists and is ${previous.status}. Use swarm_send.`);
         }
-        const worktreePath = fields.worktreeStrategy === "managed"
-          ? path.resolve(dataDir, "worktrees", swarmId, item.name) : null;
+        const reuseWorkspace = (purePipelineRevise || retryPaused) && previous?.workspace?.provider === "managed" &&
+          previous.workspace.worktreeRoot && fs.existsSync(previous.workspace.worktreeRoot);
+        const worktreePath = reuseWorkspace
+          ? previous.workspace.worktreeRoot
+          : fields.worktreeStrategy === "managed"
+            ? path.resolve(dataDir, "worktrees", swarmId, item.name) : null;
         if (isolate && worktreePath && fs.existsSync(worktreePath)) {
           const identity = getGitCheckoutIdentity(worktreePath);
           const conflict = conflictForCheckout(dataDir, identity);
           if (conflict) throw writerBusy(worktreePath, conflict, identity);
         }
-        slots.push(reserveTurn(dataDir, swarmId, { ...fields, ...item, worktreePath }, previous, opts.expectedTurn));
+        const slotFields = reuseWorkspace
+          ? { ...fields, ...item, cwd: previous.workspace.actualCwd || previous.cwd, workspace: previous.workspace, worktree: true, worktreeStrategy: "managed", worktreePath }
+          : { ...fields, ...item, worktreePath };
+        slots.push(reserveTurn(dataDir, swarmId, slotFields, previous, opts.expectedTurn));
       }
       return slots;
     } catch (err) {
@@ -1372,6 +1447,12 @@ export function sendToWorker(dataDir, opts) {
       throw new Error(`Worker "${name}" is currently running. Wait for it to finish before sending a follow-up.`);
     }
     if (previous.status === "killed") throw new Error(`Worker "${name}" was killed and cannot be resumed. Spawn a new worker instead.`);
+    if (previous.pure) {
+      throw Object.assign(
+        new Error(`Worker "${name}" was launched in pure zero-memory mode (--ephemeral) and does not persist a Codex session rollout. Spawn a new worker instead.`),
+        { code: "PURE_WORKER_EPHEMERAL" }
+      );
+    }
     if (!previous.threadId) throw new Error(`Worker "${name}" has no recorded Codex threadId (turn 1 may have failed before thread.started).`);
     if (!fs.existsSync(previous.cwd)) throw new Error(`Worker "${name}" checkout directory no longer exists: ${previous.cwd}`);
     if (isWriteSandbox(previous.sandbox) && opts.allowSharedCheckout !== true) {
@@ -2171,7 +2252,7 @@ function dashboardWorker(w, meta, node, now) {
   }
   return {
     swarmId: meta.swarmId, swarmTitle: meta.title, name: w.name, role: w.role || "worker", status: w.status,
-    mode: w.mode || "exec", sandbox: w.sandbox || "read-only", worktree: Boolean(w.worktree),
+    mode: w.mode || "exec", sandbox: w.sandbox || "read-only", worktree: Boolean(w.worktree), pure: Boolean(w.pure),
     branch: w.workspace?.branch || null, model: w.model || null, requestedModel: w.requestedModel || null,
     reasoningEffort: w.reasoningEffort || meta.defaultReasoningEffort || "medium",
     preset: w.preset || "default", qualityProfile: w.qualityProfile || "standard",
@@ -2188,8 +2269,9 @@ function dashboardWorker(w, meta, node, now) {
       : w.lastSummary || parsed.latestFinalAnswer || parsed.latestActivity || w.error || "",
     lastEventAt: parsed.lastEventAt || w.lastEventAt || w.finishedAt || w.startedAt || null,
     pipelineRef: w.pipelineRef || null, quality, verifyStatus: w.verifyStatus || node?.lastVerify?.status || null,
-    canResume: !active && w.status !== "killed" && Boolean(w.threadId) && !isPidAlive(w.runnerPid) &&
+    canResume: !active && !w.pure && w.status !== "killed" && Boolean(w.threadId) && !isPidAlive(w.runnerPid) &&
       !isPidAlive(w.codexPid) && (!w.cwd || fs.existsSync(w.cwd)),
+    ...(w.pure ? { resumeBlockedReason: "PURE_EPHEMERAL" } : {}),
     filesChangedCount: parsed.filesChanged.length,
   };
 }
