@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { publishWorkerReport, sha256Buffer } from "./artifacts.mjs";
 import { captureGitSnapshot } from "./git-state.mjs";
 import { runVerification } from "./verify.mjs";
+import { recordTurnTelemetry } from "./telemetry.mjs";
 import {
   appendBoardPost,
   buildChildEnv,
@@ -563,7 +564,8 @@ async function main() {
   const controller = new AbortController();
   const runtime = {
     dir: workerDir(dataDir, swarmId, name), signal: controller.signal, progress: {},
-    attempts: [], startedAt: nowIso(), cancelMode: null,
+    attempts: [], startedAt: nowIso(), firstProgressAt: null, maxSilenceSec: 0, stallIntervals: [], _activeStall: null,
+    cancelMode: null,
     child: null, terminatingSignal: null, needsNewline: false,
     stats: { retryCount: 0, retryMax: getMaxTransientRetries(), retryHistory: [],
       usage: null, usageComplete: true, threadId: spec.threadId || null },
@@ -597,7 +599,21 @@ async function main() {
   const workspace = { provider: spec.worktree ? "codex" : "shared", ...(spec.workspace || claimed.current.workspace) };
   const heartbeat = setInterval(() => {
     try {
-      runtime.update({ ...runtime.progress, heartbeatAt: nowIso() });
+      const now = nowIso();
+      if (!runtime.firstProgressAt && runtime.progress.lastProgressAt) {
+        runtime.firstProgressAt = runtime.progress.lastProgressAt;
+      }
+      const refIso = runtime.progress.lastProgressAt || runtime.startedAt;
+      const silenceSec = Math.max(0, Math.round((Date.now() - Date.parse(refIso)) / 1000));
+      if (silenceSec > runtime.maxSilenceSec) runtime.maxSilenceSec = silenceSec;
+      if (silenceSec >= 300) {
+        if (!runtime._activeStall) runtime._activeStall = { startedAt: now, maxSilenceSec: silenceSec };
+        else runtime._activeStall.maxSilenceSec = Math.max(runtime._activeStall.maxSilenceSec, silenceSec);
+      } else if (runtime._activeStall) {
+        runtime.stallIntervals.push({ ...runtime._activeStall, endedAt: now });
+        runtime._activeStall = null;
+      }
+      runtime.update({ ...runtime.progress, heartbeatAt: now });
     } catch (err) {
       if (err.code === "LOCK_TIMEOUT") return;
       stop("SIGTERM");
@@ -636,16 +652,33 @@ async function main() {
     clearInterval(heartbeat);
     clearInterval(cancelPoll);
   }
+  let committedMeta = null;
   try {
+    if (!runtime.firstProgressAt && runtime.progress.lastProgressAt) {
+      runtime.firstProgressAt = runtime.progress.lastProgressAt;
+    }
+    if (runtime._activeStall) {
+      runtime.stallIntervals.push({ ...runtime._activeStall, endedAt: nowIso() });
+      runtime._activeStall = null;
+    }
     const committed = await commitTurnWithRetry(spec, runtime, { result, verify, git, failure });
     if (!committed.applied) return;
     const meta = committed.current;
+    committedMeta = meta;
     process.exitCode = meta.status === "failed" ? 1 : 0;
     if (!["killed", "paused"].includes(meta.status)) {
       try { postCompletion(spec, meta); } catch (err) { logDiagnostic(spec, err); }
     }
   } finally {
     await wakePipelines(spec);
+    if (committedMeta) {
+      try {
+        const receipt = readJsonSafe(path.join(runtime.dir, `turn-${turn}.result.json`));
+        recordTurnTelemetry(dataDir, { spec, meta: committedMeta, receipt, runtime });
+      } catch (err) {
+        logDiagnostic(spec, err);
+      }
+    }
   }
 }
 

@@ -17,6 +17,13 @@ import {
   setQuotaTier,
 } from "./quota-tiers.mjs";
 import {
+  backfillHistoricalTelemetry,
+  compactHistoricalLogs,
+  formatTelemetrySummary,
+  recordOpTelemetry,
+  summarizeTelemetry,
+} from "./telemetry.mjs";
+import {
   cancelPipeline,
   createPipeline,
   getPipeline,
@@ -533,6 +540,44 @@ const TOOLS = [
         reset: {
           type: "boolean",
           description: "Reset custom cap and follow the active quota tier default.",
+        },
+      },
+    },
+  },
+  {
+    name: "swarm_telemetry",
+    description:
+      "Inspect structured Codex Swarm telemetry summaries (latency, failures, retries, tokens, hygiene, dashboard binding, disk), backfill pre-v0.5 history, or gzip-compact historical events.jsonl logs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["summary", "compact", "backfill"],
+          description: "Operation (default 'summary').",
+        },
+        days: {
+          type: "integer",
+          minimum: 0,
+          description: "Window in days for summary (default 7; 0 for all history).",
+        },
+        includeBackfill: {
+          type: "boolean",
+          description: "Include backfilled pre-v0.5 historical turns (default true).",
+        },
+        format: {
+          type: "string",
+          enum: ["text", "json"],
+          description: "Output format for summary (default 'text').",
+        },
+        minBytes: {
+          type: "integer",
+          minimum: 1,
+          description: "Minimum events.jsonl byte size to gzip-compact (default 262144).",
+        },
+        dryRun: {
+          type: "boolean",
+          description: "Preview compact savings without modifying files.",
         },
       },
     },
@@ -1073,6 +1118,35 @@ async function executeTool(dataDir, name, args = {}) {
         structuredContent: state,
       };
     }
+    case "swarm_telemetry": {
+      const action = args.action || "summary";
+      if (action === "backfill") {
+        const res = backfillHistoricalTelemetry(dataDir);
+        return {
+          text: `Telemetry backfill complete: indexed ${res.indexed} historical turn(s) (skipped ${res.skippedExisting} already recorded).`,
+          structuredContent: res,
+        };
+      }
+      if (action === "compact") {
+        const res = compactHistoricalLogs(dataDir, {
+          minBytes: args.minBytes ?? undefined,
+          dryRun: Boolean(args.dryRun),
+        });
+        const mb = (b) => `${(b / (1024 * 1024)).toFixed(2)} MB`;
+        return {
+          text: `${res.dryRun ? "[dry-run] " : ""}Scanned ${res.scanned} raw events.jsonl files (skipped ${res.skippedActive} active): ${res.compressed} compacted, ${mb(res.rawBytes)} -> ${mb(res.compressedBytes)} (saved ${mb(res.savedBytes)}).`,
+          structuredContent: res,
+        };
+      }
+      const summary = summarizeTelemetry(dataDir, {
+        days: args.days ?? 7,
+        includeBackfill: args.includeBackfill !== false,
+      });
+      return {
+        text: args.format === "json" ? JSON.stringify(summary, null, 2) : formatTelemetrySummary(summary),
+        structuredContent: summary,
+      };
+    }
     case "swarm_set_concurrency": {
       if (!args.reset && args.maxConcurrent === undefined) {
         throw new Error("Specify maxConcurrent (1-64) or reset=true.");
@@ -1175,6 +1249,57 @@ async function executeTool(dataDir, name, args = {}) {
     }
     default:
       throw new Error(`Unknown tool: ${name}`);
+  }
+}
+
+function extractOpResultMeta(toolName, args, rawRes) {
+  const sc = rawRes && typeof rawRes === "object" ? rawRes.structuredContent : null;
+  const meta = {};
+  if (sc && typeof sc === "object") {
+    if (sc.selectedSwarmId) meta.swarmId = sc.selectedSwarmId;
+    if (sc.contextId) meta.contextId = sc.contextId;
+    if (sc.selectionSource) meta.selectionSource = sc.selectionSource;
+    if (sc.selectionError) meta.selectionError = sc.selectionError;
+    if (sc.maxConcurrent != null) meta.maxConcurrent = sc.maxConcurrent;
+  }
+  if (toolName === "swarm_artifact" && args.action === "merge_check" && typeof rawRes === "string") {
+    try {
+      const parsed = JSON.parse(rawRes);
+      if (parsed.status) meta.mergeCheckStatus = parsed.status;
+      if (Array.isArray(parsed.overlaps)) meta.overlapCount = parsed.overlaps.length;
+    } catch { /* ignore */ }
+  }
+  return meta;
+}
+
+async function executeToolTracked(dataDir, name, args = {}) {
+  const start = Date.now();
+  try {
+    const rawRes = await executeTool(dataDir, name, args);
+    const text = typeof rawRes === "string" ? rawRes : (rawRes?.text || "");
+    if (name !== "swarm_telemetry") {
+      recordOpTelemetry(dataDir, {
+        tool: name,
+        durationMs: Date.now() - start,
+        ok: true,
+        args,
+        resultMeta: extractOpResultMeta(name, args, rawRes),
+        responseBytes: Buffer.byteLength(text, "utf8"),
+      });
+    }
+    return rawRes;
+  } catch (err) {
+    if (name !== "swarm_telemetry") {
+      recordOpTelemetry(dataDir, {
+        tool: name,
+        durationMs: Date.now() - start,
+        ok: false,
+        errorCode: err?.code || "ERROR",
+        args,
+        responseBytes: 0,
+      });
+    }
+    throw err;
   }
 }
 
@@ -1284,7 +1409,7 @@ function startMcpServer(dataDir) {
         const toolName = params?.name;
         const toolArgs = params?.arguments || {};
         try {
-          const rawRes = await executeTool(dataDir, toolName, toolArgs);
+          const rawRes = await executeToolTracked(dataDir, toolName, toolArgs);
           const text = typeof rawRes === "string" ? rawRes : rawRes.text;
           const resultObj = {
             content: [{ type: "text", text }],
@@ -1401,7 +1526,9 @@ async function runCli(dataDir, args) {
     ? "app_set_tier"
     : args[0] === "set_concurrency"
       ? "swarm_set_concurrency"
-      : args[0];
+      : ["telemetry", "compact_logs", "backfill_telemetry"].includes(args[0])
+        ? "swarm_telemetry"
+        : args[0];
   if (!cmd || cmd === "--help" || cmd === "-h") {
     console.log(
       [
@@ -1413,6 +1540,9 @@ async function runCli(dataDir, args) {
         "  node mcp-server.mjs --cli set_tier '{\"tier\":\"pro200\"}'",
         "  node mcp-server.mjs --cli set_concurrency 12",
         "  node mcp-server.mjs --cli set_concurrency auto",
+        "  node mcp-server.mjs --cli telemetry '{\"days\":7}'",
+        "  node mcp-server.mjs --cli compact_logs '{\"dryRun\":true}'",
+        "  node mcp-server.mjs --cli backfill_telemetry",
         "",
         "Tools:",
         ...TOOLS.map((t) => `  - ${t.name}: ${t.description}`),
@@ -1438,12 +1568,14 @@ async function runCli(dataDir, args) {
   } else if (rest[0]) {
     parsedArgs = JSON.parse(rest.join(" "));
   }
+  if (args[0] === "compact_logs" && !parsedArgs.action) parsedArgs = { action: "compact", ...parsedArgs };
+  else if (args[0] === "backfill_telemetry" && !parsedArgs.action) parsedArgs = { action: "backfill", ...parsedArgs };
 
   // In CLI mode (background run_command watcher), allow long zero-token waits up to 3600s
   if (cmd === "swarm_wait" && parsedArgs && typeof parsedArgs === "object") {
     parsedArgs = { maxTimeoutSec: 3600, ...parsedArgs };
   }
-  const out = await executeTool(dataDir, cmd, parsedArgs);
+  const out = await executeToolTracked(dataDir, cmd, parsedArgs);
   console.log(typeof out === "string" ? out : out.text);
 }
 

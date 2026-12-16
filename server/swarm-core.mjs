@@ -21,6 +21,7 @@ import {
 } from "./quota-tiers.mjs";
 import { validateVerifyCmd } from "./verify.mjs";
 import { prepareManagedWorktree } from "./git-state.mjs";
+import { readBufferPageUtf8, readEventsBuffer, resolveEventsFile } from "./telemetry.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(__dirname, "..");
@@ -1153,6 +1154,19 @@ function prepareTurn(dataDir, swarm, slot, brief, codexBin, isResume) {
     action: isResume ? "resume" : meta.mode === "review" ? "review" : "exec",
     threadId: meta.threadId, codexBin, cwd, workspace, promptPath, attachments, sliceTarget, cancelFile: meta.cancelFile,
     worktree: workspace?.provider === "codex",
+    telemetry: {
+      contextId: swarm.contextId || null,
+      dispatchOrigin: meta.dispatchOrigin || (isResume ? "resume" : meta.pipelineRef ? "pipeline" : "direct_spawn"),
+      autoWorktree: Boolean(meta.autoWorktree),
+      allowSharedCheckout: Boolean(meta.allowSharedCheckout),
+      briefBytes: Buffer.byteLength(brief || "", "utf8"),
+      promptBytes: Buffer.byteLength(prompt + "\n", "utf8"),
+      boardPostsInjected: delivery.selected.length,
+      boardPeerReportsInjected: delivery.selected.filter((p) => p.kind === "report" && p.to === "coordinator").length,
+      boardDeferredCount: delivery.omittedCount || 0,
+      attachmentCount: attachments.length,
+      attachmentBytes: attachments.reduce((sum, a) => sum + (a.bytes || 0), 0),
+    },
   };
   for (const key of ["requestedCwd", "sandbox", "model", "requestedModel", "reasoningEffort", "profile", "addDirs",
     "reviewTarget", "skipGitRepoCheck", "pipelineRef", "dispatchId", "preset", "qualityProfile", "isolatedContext",
@@ -1512,6 +1526,22 @@ export function readWorkerOutput(
         }
       }
     }
+    if (stream === "events") {
+      const evData = readEventsBuffer(filePath);
+      if (!evData) {
+        return {
+          swarm, worker: meta, turn: t, stream, filePath, truncated: false,
+          offsetBytes: 0, nextOffsetBytes: 0, totalBytes: 0, eof: true, sha256: null, content: "",
+        };
+      }
+      const page = readBufferPageUtf8(evData.buffer, {
+        offsetBytes: offsetBytes || 0,
+        maxBytes: maxBytes || Math.min(Number(maxChars) || 16384, 32768),
+      });
+      return {
+        swarm, worker: meta, turn: t, stream, filePath: evData.path, truncated: !page.eof, ...page,
+      };
+    }
     if (!fs.existsSync(filePath)) {
       return {
         swarm,
@@ -1548,7 +1578,14 @@ export function readWorkerOutput(
   let content = "";
   let truncated = false;
   let totalBytes = 0;
-  if (fs.existsSync(filePath)) {
+  if (stream === "events" && !fs.existsSync(filePath)) {
+    const evData = readEventsBuffer(filePath);
+    if (evData) {
+      filePath = evData.path;
+      totalBytes = evData.buffer.length;
+      content = evData.buffer.toString("utf8");
+    }
+  } else if (fs.existsSync(filePath)) {
     const stat = fs.statSync(filePath);
     totalBytes = stat.size;
     if ((stream === "events" || stream === "stderr") && stat.size > limit * 4) {
@@ -1886,47 +1923,69 @@ export function parseWorkerEvents(eventsFile, { maxTimeline = 40, maxCommands = 
     latestActivity: null,
     lastEventAt: null,
   };
-  if (!eventsFile || !fs.existsSync(eventsFile)) return empty;
+  const resolved = resolveEventsFile(eventsFile);
+  if (!resolved) return empty;
+  const actualPath = resolved.path;
 
   let stat;
   try {
-    stat = fs.statSync(eventsFile);
+    stat = fs.statSync(actualPath);
   } catch {
     return empty;
   }
 
-  let st = eventParseCache.get(eventsFile);
-  if (!st || st.ino !== stat.ino || stat.size < st.offset ||
-      (stat.size === st.offset && stat.mtimeMs !== st.mtimeMs)) {
-    st = createEmptyParseState();
-    st.ino = stat.ino;
-  }
-  eventParseCache.delete(eventsFile);
-  eventParseCache.set(eventsFile, st);
-  if (eventParseCache.size > 128) eventParseCache.delete(eventParseCache.keys().next().value);
-
-  if (stat.size > st.offset) {
-    const fd = fs.openSync(eventsFile, "r");
-    try {
+  let st = eventParseCache.get(actualPath);
+  if (resolved.compressed) {
+    if (!st || st.ino !== stat.ino || st.size !== stat.size || st.mtimeMs !== stat.mtimeMs) {
+      st = createEmptyParseState();
+      st.ino = stat.ino;
+      st.size = stat.size;
       st.mtimeMs = stat.mtimeMs;
-      const buf = Buffer.allocUnsafe(Math.min(stat.size - st.offset, 256 * 1024));
-      while (st.offset < stat.size) {
-        const n = fs.readSync(fd, buf, 0, Math.min(stat.size - st.offset, buf.length), st.offset);
-        if (!n) break;
-        st.offset += n;
-        const lines = (st.partialLine + st.decoder.write(buf.subarray(0, n))).split(/\r?\n/);
-        st.partialLine = lines.pop();
-        for (const line of lines) ingestEventLine(st, line);
+      try {
+        const evData = readEventsBuffer(actualPath);
+        if (evData) {
+          for (const line of evData.buffer.toString("utf8").split(/\r?\n/)) ingestEventLine(st, line);
+        }
+      } catch {
+        return empty;
       }
-      // A CLI may exit without a final newline. Consume complete JSON once,
-      // retaining only genuinely partial records for the next incremental read.
-      if (st.partialLine.trimEnd().endsWith("}")) {
-        const before = st.eventCount;
-        ingestEventLine(st, st.partialLine);
-        if (before !== st.eventCount) st.partialLine = "";
+    }
+    eventParseCache.delete(actualPath);
+    eventParseCache.set(actualPath, st);
+    if (eventParseCache.size > 128) eventParseCache.delete(eventParseCache.keys().next().value);
+  } else {
+    if (!st || st.ino !== stat.ino || stat.size < st.offset ||
+        (stat.size === st.offset && stat.mtimeMs !== st.mtimeMs)) {
+      st = createEmptyParseState();
+      st.ino = stat.ino;
+    }
+    eventParseCache.delete(actualPath);
+    eventParseCache.set(actualPath, st);
+    if (eventParseCache.size > 128) eventParseCache.delete(eventParseCache.keys().next().value);
+
+    if (stat.size > st.offset) {
+      const fd = fs.openSync(actualPath, "r");
+      try {
+        st.mtimeMs = stat.mtimeMs;
+        const buf = Buffer.allocUnsafe(Math.min(stat.size - st.offset, 256 * 1024));
+        while (st.offset < stat.size) {
+          const n = fs.readSync(fd, buf, 0, Math.min(stat.size - st.offset, buf.length), st.offset);
+          if (!n) break;
+          st.offset += n;
+          const lines = (st.partialLine + st.decoder.write(buf.subarray(0, n))).split(/\r?\n/);
+          st.partialLine = lines.pop();
+          for (const line of lines) ingestEventLine(st, line);
+        }
+        // A CLI may exit without a final newline. Consume complete JSON once,
+        // retaining only genuinely partial records for the next incremental read.
+        if (st.partialLine.trimEnd().endsWith("}")) {
+          const before = st.eventCount;
+          ingestEventLine(st, st.partialLine);
+          if (before !== st.eventCount) st.partialLine = "";
+        }
+      } finally {
+        fs.closeSync(fd);
       }
-    } finally {
-      fs.closeSync(fd);
     }
   }
 

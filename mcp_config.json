@@ -41,6 +41,9 @@
         },
         "swarm_set_concurrency": {
           "eager": true
+        },
+        "swarm_telemetry": {
+          "eager": true
         }
       }
     }
