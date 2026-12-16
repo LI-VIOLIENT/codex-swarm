@@ -20,7 +20,7 @@ import {
 } from "./swarm-core.mjs";
 import { sha256Buffer } from "./artifacts.mjs";
 import { parseWorkerVerdict, validatePreset, validateQualityProfile, VERDICT_PRESETS } from "./prompt-presets.mjs";
-import { getQuotaTierConfig, normalizeQuotaTier, QUOTA_TIERS } from "./quota-tiers.mjs";
+import { getQuotaTierConfig, MAX_CONCURRENT_LIMIT, normalizeQuotaTier, QUOTA_TIERS } from "./quota-tiers.mjs";
 import { validateVerifyCmd } from "./verify.mjs";
 
 const NODE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -732,7 +732,7 @@ function advancePipeline(dataDir, swarmId, pipelineId, dispatchLimit) {
     publishAcceptedReports(ctx);
     propagate(ctx);
     let occupied = pipeline.nodes.filter(n => occupiesSlot(ctx, n)).length;
-    const limit = pipeline.maxParallel ?? DEFAULT_MAX_CONCURRENT;
+    const limit = pipeline.maxParallel ?? getMaxConcurrent(dataDir);
     const writers = planWriters(ctx);
     let deferred = null;
     for (const node of pipeline.nodes) {
@@ -848,7 +848,7 @@ export function tickAllSwarmPipelines(dataDir, { preferredSwarmId = null } = {})
 
 export function createPipeline(dataDir, { swarmId, name, nodes, fanOut, reduce, title, goal, cwd, contextId, maxParallel }) {
   // Validate all explicit inputs before resolveSwarm can auto-create a swarm.
-  if (maxParallel != null) integer(maxParallel, "maxParallel", 1, DEFAULT_MAX_CONCURRENT);
+  if (maxParallel != null) integer(maxParallel, "maxParallel", 1, MAX_CONCURRENT_LIMIT);
   const normalized = normalizeDag(fanOut !== undefined || reduce !== undefined
     ? expandFanOutReduce({ nodes, fanOut, reduce }) : nodes);
   const globalTier = getQuotaTierConfig(dataDir);
@@ -858,9 +858,8 @@ export function createPipeline(dataDir, { swarmId, name, nodes, fanOut, reduce, 
   // An unpinned unlimited swarm keeps the original 1 revision / 2 reviews.
   const swarmTier = swarm.quotaTier == null ? null : QUOTA_TIERS[normalizeQuotaTier(swarm.quotaTier)];
   const tier = swarmTier ?? (globalTier.id === "unlimited" ? null : globalTier);
-  const parallel = maxParallel ?? (tier
-    ? Math.min(swarmTier?.maxConcurrent ?? DEFAULT_MAX_CONCURRENT, getMaxConcurrent(dataDir, globalTier))
-    : DEFAULT_MAX_CONCURRENT);
+  const globalCap = getMaxConcurrent(dataDir, globalTier);
+  const parallel = maxParallel ?? (swarmTier ? Math.min(swarmTier.maxConcurrent, globalCap) : globalCap);
   for (const node of normalized) {
     node.reasoningEffort ||= swarm.defaultReasoningEffort || "medium";
     node.maxRevisions ??= node.verifyCmd ? (tier?.defaultMaxRevisions ?? 1) : 0;

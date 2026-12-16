@@ -8,7 +8,14 @@ import {
   resolveArtifact,
 } from "./artifacts.mjs";
 import { QUALITY_PROFILES, WORKER_PRESETS } from "./prompt-presets.mjs";
-import { getQuotaTierConfig, QUOTA_TIERS, setQuotaTier } from "./quota-tiers.mjs";
+import {
+  getMaxConcurrentConfig,
+  getQuotaTierConfig,
+  MAX_CONCURRENT_LIMIT,
+  QUOTA_TIERS,
+  setMaxConcurrent,
+  setQuotaTier,
+} from "./quota-tiers.mjs";
 import {
   cancelPipeline,
   createPipeline,
@@ -124,14 +131,19 @@ function formatNodeRow(n) {
   return `- ${n.id} (@${n.workerName}) [${n.state}]${deps}${n.turn ? ` turn=${n.turn}` : ""}${formatQuality(n)}${n.error ? ` ! ${n.error}` : ""}`;
 }
 
-function formatQuotaStatus({ quotaTier, globalRunningCount, maxConcurrent }) {
-  return `Quota tier: ${quotaTier.id} (cap ${quotaTier.maxConcurrent}) | Global running Codex workers: ${globalRunningCount}/${maxConcurrent}`;
+function formatQuotaStatus({ quotaTier, globalRunningCount, maxConcurrent, maxConcurrentConfig }) {
+  const capLabel = maxConcurrentConfig?.source === "settings"
+    ? `custom cap ${maxConcurrent}`
+    : maxConcurrentConfig?.source === "env"
+      ? `env cap ${maxConcurrent}`
+      : `cap ${maxConcurrent}`;
+  return `Quota tier: ${quotaTier.id} (${capLabel}) | Global running Codex workers: ${globalRunningCount}/${maxConcurrent}`;
 }
 
 const EFFORT = { type: "string", enum: ["low", "medium", "high", "xhigh", "max", "ultra"] };
 const QUALITY_PROFILE = { type: "string", enum: Object.keys(QUALITY_PROFILES) };
 const QUOTA_TIER = { type: "string", enum: Object.keys(QUOTA_TIERS) };
-const PARALLELISM = { type: "integer", minimum: 1, maximum: 24 };
+const PARALLELISM = { type: "integer", minimum: 1, maximum: MAX_CONCURRENT_LIMIT };
 const NODE_ID = { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{0,47}$" };
 const QUALITY_FIELDS = {
   preset: { type: "string", enum: Object.keys(WORKER_PRESETS) },
@@ -505,6 +517,26 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "swarm_set_concurrency",
+    description:
+      `Set a custom global concurrency cap (1-${MAX_CONCURRENT_LIMIT}) for Codex workers, or pass reset=true to follow the active quota tier default.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        maxConcurrent: {
+          type: "integer",
+          minimum: 1,
+          maximum: MAX_CONCURRENT_LIMIT,
+          description: `Custom global max concurrent Codex workers (1-${MAX_CONCURRENT_LIMIT}).`,
+        },
+        reset: {
+          type: "boolean",
+          description: "Reset custom cap and follow the active quota tier default.",
+        },
+      },
+    },
+  },
   // --- App-only tools (visible only to the dashboard UI, hidden from the model) ---
   {
     name: "app_set_tier",
@@ -798,8 +830,11 @@ async function executeTool(dataDir, name, args = {}) {
     case "swarm_status": {
       if (args.listAll) {
         const quotaTier = getQuotaTierConfig(dataDir);
+        const maxConcurrentConfig = getMaxConcurrentConfig(dataDir, quotaTier);
         const header = formatQuotaStatus({
-          quotaTier, maxConcurrent: getMaxConcurrent(dataDir, quotaTier),
+          quotaTier,
+          maxConcurrent: maxConcurrentConfig.maxConcurrent,
+          maxConcurrentConfig,
           globalRunningCount: listGlobalRunningWorkers(dataDir).length,
         });
         const all = listSwarms(dataDir, Infinity);
@@ -1038,13 +1073,41 @@ async function executeTool(dataDir, name, args = {}) {
         structuredContent: state,
       };
     }
+    case "swarm_set_concurrency": {
+      if (!args.reset && args.maxConcurrent === undefined) {
+        throw new Error("Specify maxConcurrent (1-64) or reset=true.");
+      }
+      const before = getMaxConcurrent(dataDir);
+      const maxConcurrentConfig = setMaxConcurrent(dataDir, args.reset ? null : args.maxConcurrent);
+      const quotaTier = getQuotaTierConfig(dataDir);
+      if (maxConcurrentConfig.maxConcurrent > before) tickAllSwarmPipelines(dataDir);
+      const saved = maxConcurrentConfig.source === "env"
+        ? `Saved ${maxConcurrentConfig.savedMaxConcurrent ?? "tier default"}. CODEX_SWARM_MAX_CONCURRENT overrides settings. `
+        : "";
+      const mode = maxConcurrentConfig.source === "settings"
+        ? `custom cap ${maxConcurrentConfig.maxConcurrent}`
+        : maxConcurrentConfig.source === "env"
+          ? `env cap ${maxConcurrentConfig.maxConcurrent}`
+          : `tier default ${maxConcurrentConfig.maxConcurrent} (${quotaTier.id})`;
+      return {
+        text: `${saved}Global concurrency limit: ${mode}`,
+        structuredContent: {
+          quotaTier,
+          maxConcurrent: maxConcurrentConfig.maxConcurrent,
+          maxConcurrentConfig,
+        },
+      };
+    }
     case "app_set_tier": {
+      const before = getMaxConcurrent(dataDir);
       const quotaTier = setQuotaTier(dataDir, args.tier);
-      const maxConcurrent = getMaxConcurrent(dataDir, quotaTier);
+      const maxConcurrentConfig = getMaxConcurrentConfig(dataDir, quotaTier);
+      const maxConcurrent = maxConcurrentConfig.maxConcurrent;
+      if (maxConcurrent > before) tickAllSwarmPipelines(dataDir);
       const saved = quotaTier.source === "env" ? `Saved ${quotaTier.savedTier}. CODEX_SWARM_TIER overrides settings. ` : "";
       return {
         text: `${saved}Quota tier: ${quotaTier.id} (cap ${maxConcurrent})`,
-        structuredContent: { quotaTier, maxConcurrent },
+        structuredContent: { quotaTier, maxConcurrent, maxConcurrentConfig },
       };
     }
     case "app_get_state": {
@@ -1334,7 +1397,11 @@ function startMcpServer(dataDir) {
 
 // --- CLI Mode (--cli <tool> [json-args | --stdin | --file <path>]) ---
 async function runCli(dataDir, args) {
-  const cmd = args[0] === "set_tier" ? "app_set_tier" : args[0];
+  const cmd = args[0] === "set_tier"
+    ? "app_set_tier"
+    : args[0] === "set_concurrency"
+      ? "swarm_set_concurrency"
+      : args[0];
   if (!cmd || cmd === "--help" || cmd === "-h") {
     console.log(
       [
@@ -1344,6 +1411,8 @@ async function runCli(dataDir, args) {
         "  node mcp-server.mjs --cli <tool_name> --stdin <<'EOF' ... EOF",
         "  node mcp-server.mjs --cli <tool_name> --file args.json",
         "  node mcp-server.mjs --cli set_tier '{\"tier\":\"pro200\"}'",
+        "  node mcp-server.mjs --cli set_concurrency 12",
+        "  node mcp-server.mjs --cli set_concurrency auto",
         "",
         "Tools:",
         ...TOOLS.map((t) => `  - ${t.name}: ${t.description}`),
@@ -1361,6 +1430,11 @@ async function runCli(dataDir, args) {
     parsedArgs = JSON.parse(fs.readFileSync(path.resolve(rest[1]), "utf8"));
   } else if (cmd === "app_set_tier" && rest.length === 1 && !rest[0].trimStart().startsWith("{")) {
     parsedArgs = { tier: rest[0] };
+  } else if (cmd === "swarm_set_concurrency" && rest.length === 1 && !rest[0].trimStart().startsWith("{")) {
+    const val = rest[0].trim().toLowerCase();
+    parsedArgs = ["auto", "tier", "default", "reset", "null"].includes(val)
+      ? { reset: true }
+      : { maxConcurrent: Number.parseInt(val, 10) };
   } else if (rest[0]) {
     parsedArgs = JSON.parse(rest.join(" "));
   }

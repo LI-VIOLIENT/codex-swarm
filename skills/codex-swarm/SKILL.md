@@ -27,9 +27,9 @@ Read `swarm_status({ listAll: true })` before dispatch. Use the active tier and 
 
 ### Select a profile
 
-1. **Dashboard** — Use the top-bar selector beside the concurrency meter. It saves the global profile in `settings.json` in the server data directory.
-2. **CLI** — From the plugin root, run `node server/mcp-server.mjs --cli set_tier '{"tier":"pro200"}'` with the same `CODEX_SWARM_DATA_DIR` as the server.
-3. **Environment** — Set `CODEX_SWARM_TIER=plus` in the MCP server environment. It overrides saved settings. Dashboard and CLI changes are saved for when you remove the variable and restart the server. Without either setting, the global tier is `unlimited`. `CODEX_SWARM_MAX_CONCURRENT` overrides the global slot count separately, up to 24.
+1. **Dashboard** — Use the top-bar tier selector and inline concurrency cap control (`−` / input / `+` / `↺`, range 1–64) beside the concurrency meter. Both persist in `settings.json` in the server data directory; raising the cap wakes queued pipelines immediately.
+2. **MCP / CLI** — Call `swarm_set_concurrency({ maxConcurrent: 12 })` (or `{ reset: true }` to follow the tier), or run `node server/mcp-server.mjs --cli set_tier '{"tier":"pro200"}'` / `node server/mcp-server.mjs --cli set_concurrency 12` (or `auto`) with the same `CODEX_SWARM_DATA_DIR` as the server.
+3. **Environment** — Set `CODEX_SWARM_TIER=plus` in the MCP server environment. It overrides saved settings. Dashboard and CLI changes are saved for when you remove the variable and restart the server. Without either setting, the global tier is `unlimited`. `CODEX_SWARM_MAX_CONCURRENT` overrides the global slot count separately, up to 64.
 4. **Single swarm** — Pass `swarm_create({ quotaTier: "pro200", title: "Parser reliability", cwd: "<absolute-project-root>" })` to inherit the profile's effort and quality unless explicitly overridden. This leaves global capacity unchanged. Use `maxParallel` to limit a pipeline further.
 
 Match the new swarm's `quotaTier` to the active profile unless a different job budget is requested. The default pipeline width for an explicit swarm tier is the smaller of its slot count and the global limit. Omitting `quotaTier` keeps the default effort at `medium` and uses the global tier for gate budgets, with one exception. With no swarm tier and global `unlimited`, verification allows one fix and review allows two rounds by default. Set explicit node limits to override the applicable defaults.

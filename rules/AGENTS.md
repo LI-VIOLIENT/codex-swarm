@@ -8,6 +8,7 @@ For Codex delegation, second opinions, reviews or parallel agents, use the `code
   `pro200` (20) uses 4–16 at `medium` + `deep`. `pro500` (24) uses 6–20 at `medium` + `deep`.
   `unlimited` (24) runs all independent slices in parallel. Use Best-of-N for hard decisions.
   Pass the chosen `quotaTier` to `swarm_create` to inherit effort, quality and pipeline defaults.
+  Use `swarm_set_concurrency({ maxConcurrent })` (1–64, or `{ reset: true }`) or the dashboard topbar control to set a custom global concurrency cap at any time; raising the cap wakes queued pipelines immediately.
 - **Dispatch independent ready slices together within budget.** Define dependencies, checks and owners first.
   Use one worker for an atomic task, `tasks` for distinct slices and `n` for independent alternatives.
   Pass the same `contextId` to `swarm_create`, `swarm_dashboard`, `swarm_status`, `swarm_board` and `swarm_read` to follow the active swarm in one conversation. Use explicit `swarmId` for targeted actions.

@@ -39,6 +39,9 @@ const state = {
   autoRefresh: true,
   busyAction: false,
   pendingTier: null,
+  pendingCap: false,
+  editingCap: false,
+  capDraft: null,
   composerKey: null,
   drafts: new Map(),
   modelOverrides: new Map(),
@@ -823,6 +826,55 @@ async function changeQuotaTier(tier) {
   await refreshState({ silent: true });
 }
 
+async function changeConcurrencyCap(rawValue) {
+  if (state.pendingCap || !state.connected || !state.canCallServer) return;
+  const reset = rawValue === null;
+  const maxLimit = state.data?.maxConcurrentConfig?.limit ?? 64;
+  let maxConcurrent = null;
+  if (!reset) {
+    const parsed = Number.parseInt(String(rawValue).trim(), 10);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > maxLimit) {
+      showToast(`并发上限必须为 1–${maxLimit} 的整数`);
+      render();
+      return;
+    }
+    maxConcurrent = parsed;
+    if (maxConcurrent === state.data?.maxConcurrent && state.data?.maxConcurrentConfig?.source === "settings") {
+      return;
+    }
+  }
+  state.pendingCap = true;
+  state.editingCap = false;
+  state.capDraft = null;
+  render();
+  try {
+    const result = await callAppTool(
+      "swarm_set_concurrency",
+      reset ? { reset: true } : { maxConcurrent }
+    );
+    if (result?.quotaTier) state.data.quotaTier = result.quotaTier;
+    if (result?.maxConcurrent != null) state.data.maxConcurrent = result.maxConcurrent;
+    if (result?.maxConcurrentConfig) state.data.maxConcurrentConfig = result.maxConcurrentConfig;
+    const cfg = state.data.maxConcurrentConfig;
+    if (cfg?.source === "env") {
+      showToast(reset
+        ? "已清除自定义上限，移除 CODEX_SWARM_MAX_CONCURRENT 后恢复跟随档位"
+        : `已保存并发上限 ${maxConcurrent}，移除 CODEX_SWARM_MAX_CONCURRENT 后生效`);
+    } else if (reset) {
+      showToast(`已恢复跟随档位默认并发上限 (${state.data.maxConcurrent})`);
+    } else {
+      showToast(`全局并发上限已设为 ${state.data.maxConcurrent}`);
+    }
+  } catch (err) {
+    showToast(`设置并发上限失败：${err.message}`);
+    return;
+  } finally {
+    state.pendingCap = false;
+    render();
+  }
+  await refreshState({ silent: true });
+}
+
 function truncatedCount(shown = 0, total, truncated) {
   if (Number.isFinite(total) && total > shown) return `${shown}/${total}`;
   return truncated ? `${shown}（已截断）` : "";
@@ -855,7 +907,18 @@ function syncSwarmSelect(data) {
 
 function renderTopbar(data) {
   const running = data.fleetStats?.occupied ?? data.globalRunningCount ?? data.fleet?.length ?? 0;
+  const capCfg = data.maxConcurrentConfig || {};
   const maxCap = data.maxConcurrent ?? data.quotaTier?.maxConcurrent ?? 24;
+  const capLimit = capCfg.limit ?? 64;
+  const tierDefault = capCfg.tierDefault ?? data.quotaTier?.maxConcurrent ?? 24;
+  const isCustomCap = capCfg.source === "settings";
+  const capDisabled = state.pendingCap || !state.connected || !state.canCallServer;
+  const capTitle = capCfg.source === "env"
+    ? "当前由环境变量 CODEX_SWARM_MAX_CONCURRENT 锁定，修改将写入 settings.json，移除环境变量后生效"
+    : isCustomCap
+      ? `已自定义全局并发上限 ${maxCap}（当前档位默认 ${tierDefault}），点 ↺ 恢复跟随档位`
+      : `全局并发上限（1–${capLimit}），可直接输入或增减自定义`;
+  const inputVal = state.editingCap && state.capDraft !== null ? state.capDraft : maxCap;
   const fillCls = running >= maxCap ? "full" : running >= Math.ceil(maxCap * 0.7) ? "warn" : "";
   const pinned = state.selectionMode === "pinned";
   const binding = !state.confirmedSwarmId ? "未绑定" : pinned ? "已固定" : (data.selectionSource === "context" || Boolean(data.contextId)) ? "当前会话" : "全局默认";
@@ -877,8 +940,14 @@ function renderTopbar(data) {
       ${pinned ? `<button class="btn btn-xs" id="btn-follow" type="button">回到当前对话</button>` : ""}
       <div class="capacity">
         ${renderTierSelect(data)}
-        <div class="cap-pill" title="全局并发槽位占用，包含启动和退避">
-          <span>并发 ${esc(running)}/${esc(maxCap)}</span>
+        <div class="cap-pill ${isCustomCap ? "cap-custom" : ""}" title="${esc(capTitle)}">
+          <span>并发 ${esc(running)}/</span>
+          <span class="cap-ctrl">
+            <button class="cap-step" id="btn-cap-dec" type="button" aria-label="降低并发上限" ${capDisabled || maxCap <= 1 ? "disabled" : ""}>−</button>
+            <input id="cap-input" class="cap-input" type="number" min="1" max="${esc(capLimit)}" value="${esc(inputVal)}" aria-label="全局并发上限" ${capDisabled ? "disabled" : ""} />
+            <button class="cap-step" id="btn-cap-inc" type="button" aria-label="提高并发上限" ${capDisabled || maxCap >= capLimit ? "disabled" : ""}>+</button>
+            ${isCustomCap ? `<button class="cap-step cap-reset" id="btn-cap-reset" type="button" aria-label="恢复档位默认上限" title="恢复跟随档位默认 (${esc(tierDefault)})" ${capDisabled ? "disabled" : ""}>↺</button>` : ""}
+          </span>
           <progress class="cap-bar ${fillCls}" value="${esc(running)}" max="${esc(maxCap)}" aria-label="并发槽位占用"></progress>
         </div>
       </div>
@@ -1576,7 +1645,9 @@ function render() {
   const fleet = state.topView === "fleet";
   const stale = state.error ? `<div class="error-note" role="status">同步失败 · ${esc(state.error)}</div>` : "";
   syncSwarmSelect(data);
-  updatePane(topSlot, data ? renderTopbar(data) + stale : "");
+  if (!(state.editingCap && document.activeElement?.id === "cap-input")) {
+    updatePane(topSlot, data ? renderTopbar(data) + stale : "");
+  }
   updatePane(kpiSlot, !fleet && swarm ? renderKpiBar(swarm) : "");
   if (!data) {
     updatePane(contentSlot, `<div class="empty">
@@ -1634,10 +1705,47 @@ const shell = document.getElementById("app-shell");
 shell.addEventListener("change", e => {
   if (e.target.id === "tier-select") {
     void changeQuotaTier(e.target.value);
+  } else if (e.target.id === "cap-input") {
+    void changeConcurrencyCap(e.target.value);
   } else if (e.target.id === "swarm-select") {
     requestPin(e.target.value, { dropdown: true });
   } else if (e.target.id === "turn-select") {
     openWorker(state.selectedWorker, Number(e.target.value), state.activeTab);
+  }
+});
+
+shell.addEventListener("focusin", e => {
+  if (e.target.id === "cap-input") {
+    state.editingCap = true;
+    state.capDraft = e.target.value;
+  }
+});
+
+shell.addEventListener("input", e => {
+  if (e.target.id === "cap-input") {
+    state.editingCap = true;
+    state.capDraft = e.target.value;
+  }
+});
+
+shell.addEventListener("focusout", e => {
+  if (e.target.id === "cap-input" && state.editingCap) {
+    state.editingCap = false;
+    state.capDraft = null;
+    render();
+  }
+});
+
+shell.addEventListener("keydown", e => {
+  if (e.target.id !== "cap-input") return;
+  if (e.key === "Enter") {
+    e.preventDefault();
+    void changeConcurrencyCap(e.target.value);
+  } else if (e.key === "Escape") {
+    state.editingCap = false;
+    state.capDraft = null;
+    e.target.blur?.();
+    render();
   }
 });
 
@@ -1646,6 +1754,16 @@ shell.addEventListener("click", e => {
   if (!el || el.disabled) return;
   const d = el.dataset;
   switch (el.id) {
+    case "btn-cap-dec": {
+      const cur = state.data?.maxConcurrent ?? 24;
+      return void changeConcurrencyCap(Math.max(1, cur - 1));
+    }
+    case "btn-cap-inc": {
+      const cur = state.data?.maxConcurrent ?? 24;
+      const maxLimit = state.data?.maxConcurrentConfig?.limit ?? 64;
+      return void changeConcurrencyCap(Math.min(maxLimit, cur + 1));
+    }
+    case "btn-cap-reset": return void changeConcurrencyCap(null);
     case "btn-retry": case "btn-empty-refresh": case "btn-refresh": return void refreshState();
     case "btn-live":
       state.autoRefresh = !state.autoRefresh;

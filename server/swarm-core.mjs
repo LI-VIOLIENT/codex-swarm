@@ -11,7 +11,14 @@ import {
   resolveAttachments,
 } from "./artifacts.mjs";
 import { buildWorkerContract, validatePreset, validateQualityProfile } from "./prompt-presets.mjs";
-import { getQuotaTierConfig, listQuotaTiers, normalizeQuotaTier, QUOTA_TIERS } from "./quota-tiers.mjs";
+import {
+  getMaxConcurrentConfig,
+  getQuotaTierConfig,
+  listQuotaTiers,
+  MAX_CONCURRENT_LIMIT,
+  normalizeQuotaTier,
+  QUOTA_TIERS,
+} from "./quota-tiers.mjs";
 import { validateVerifyCmd } from "./verify.mjs";
 import { prepareManagedWorktree } from "./git-state.mjs";
 
@@ -36,14 +43,7 @@ export function getDataDir(explicitDir) {
 }
 
 export function getMaxConcurrent(dataDir = null, quotaTier = null) {
-  const raw = process.env.CODEX_SWARM_MAX_CONCURRENT;
-  if (raw !== undefined) {
-    const parsed = Number.parseInt(raw, 10);
-    if (Number.isInteger(parsed) && parsed >= 1) {
-      return Math.min(parsed, DEFAULT_MAX_CONCURRENT);
-    }
-  }
-  return (quotaTier ?? getQuotaTierConfig(dataDir)).maxConcurrent;
+  return getMaxConcurrentConfig(dataDir, quotaTier).maxConcurrent;
 }
 
 export function buildChildEnv(extraEnv = {}) {
@@ -1204,11 +1204,12 @@ export function spawnWorkers(dataDir, opts) {
   const sliced = Array.isArray(tasks) && tasks.length > 0;
   if (sliced && n > 1) throw new Error("Specify either 'tasks' or 'n', not both.");
   const size = sliced ? tasks.length : Number.isInteger(n) && n > 1 ? n : 1;
+  const maxLimit = Math.max(MAX_CONCURRENT_LIMIT, getMaxConcurrent(dataDir));
   if (opts.maxParallel != null && (!Number.isInteger(opts.maxParallel) ||
-      opts.maxParallel < 1 || opts.maxParallel > DEFAULT_MAX_CONCURRENT)) {
-    throw new Error(`maxParallel must be an integer between 1 and ${DEFAULT_MAX_CONCURRENT}.`);
+      opts.maxParallel < 1 || opts.maxParallel > maxLimit)) {
+    throw new Error(`maxParallel must be an integer between 1 and ${maxLimit}.`);
   }
-  if (size > DEFAULT_MAX_CONCURRENT || (opts.maxParallel != null && size > opts.maxParallel)) {
+  if (size > maxLimit || (opts.maxParallel != null && size > opts.maxParallel)) {
     throw new Error(`Concurrency cap exceeded: requested ${size} workers. Use queueIfBusy via swarm_spawn for queued batches.`);
   }
   const plan = Array.from({ length: size }, (_, i) => ({
@@ -2139,7 +2140,8 @@ export function getDashboardState(dataDir, swarmIdOrOpts = {}) {
     typeof swarmIdOrOpts === "string" ? { swarmId: swarmIdOrOpts } : swarmIdOrOpts || {};
   const now = Date.now();
   const quotaTier = getQuotaTierConfig(dataDir);
-  const maxConcurrent = getMaxConcurrent(dataDir, quotaTier);
+  const maxConcurrentConfig = getMaxConcurrentConfig(dataDir, quotaTier);
+  const maxConcurrent = maxConcurrentConfig.maxConcurrent;
   const snapshot = scanSwarms(dataDir);
   const activeSwarmId = getActiveSwarmId(dataDir);
   const lookup = id => snapshot.find(({ meta }) => meta.swarmId === id);
@@ -2254,7 +2256,7 @@ export function getDashboardState(dataDir, swarmIdOrOpts = {}) {
   fleetStats.queued = queue.length;
   const recentAlerts = alerts.sort((a, b) => (b.timestamp || "").localeCompare(a.timestamp || "")).slice(0, 30);
   return {
-    schemaVersion: 4, generatedAt: nowIso(), maxConcurrent, globalRunningCount: globalRunning.length,
+    schemaVersion: 4, generatedAt: nowIso(), maxConcurrent, maxConcurrentConfig, globalRunningCount: globalRunning.length,
     quotaTier, quotaTiers: listQuotaTiers(),
     globalRunning, fleet, fleetStats, queue, recentAlerts, activeSwarmId,
     selectionSource, contextId, contextSwarmId, requestedSwarmId: swarmId,

@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+export const MAX_CONCURRENT_LIMIT = 64;
+
 export const QUOTA_TIERS = Object.freeze({
   plus: Object.freeze({
     id: "plus", label: "Plus ($20/mo)", shortLabel: "Plus · 4路",
@@ -74,9 +76,7 @@ export function getQuotaTierConfig(dataDir) {
   return { ...QUOTA_TIERS.unlimited, source: "default" };
 }
 
-export function setQuotaTier(dataDir, tier) {
-  const quotaTier = normalizeQuotaTier(tier);
-  const settings = { ...readSettings(dataDir), quotaTier, updatedAt: new Date().toISOString() };
+function writeSettings(dataDir, settings) {
   fs.mkdirSync(dataDir, { recursive: true });
   const file = path.join(dataDir, "settings.json");
   const tmp = `${file}.${randomUUID()}.tmp`;
@@ -86,6 +86,73 @@ export function setQuotaTier(dataDir, tier) {
   } finally {
     fs.rmSync(tmp, { force: true });
   }
+}
+
+export function normalizeMaxConcurrent(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim().toLowerCase();
+    if (!trimmed || ["auto", "tier", "default", "reset"].includes(trimmed)) return null;
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(`Invalid maxConcurrent. Expected an integer between 1 and ${MAX_CONCURRENT_LIMIT}, or null to follow the quota tier.`);
+    }
+    raw = Number.parseInt(trimmed, 10);
+  }
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > MAX_CONCURRENT_LIMIT) {
+    throw new Error(`Invalid maxConcurrent. Expected an integer between 1 and ${MAX_CONCURRENT_LIMIT}, or null to follow the quota tier.`);
+  }
+  return raw;
+}
+
+export function getMaxConcurrentConfig(dataDir = null, quotaTier = null) {
+  const tier = quotaTier ?? getQuotaTierConfig(dataDir);
+  const savedRaw = dataDir ? readSettings(dataDir).maxConcurrent : undefined;
+  const customMaxConcurrent = savedRaw === undefined || savedRaw === null ? null : normalizeMaxConcurrent(savedRaw);
+  const envRaw = process.env.CODEX_SWARM_MAX_CONCURRENT;
+  if (envRaw !== undefined) {
+    const parsed = Number.parseInt(envRaw, 10);
+    if (Number.isInteger(parsed) && parsed >= 1) {
+      return {
+        maxConcurrent: Math.min(parsed, MAX_CONCURRENT_LIMIT),
+        source: "env",
+        tierDefault: tier.maxConcurrent,
+        customMaxConcurrent,
+        limit: MAX_CONCURRENT_LIMIT,
+      };
+    }
+  }
+  if (customMaxConcurrent !== null) {
+    return {
+      maxConcurrent: customMaxConcurrent,
+      source: "settings",
+      tierDefault: tier.maxConcurrent,
+      customMaxConcurrent,
+      limit: MAX_CONCURRENT_LIMIT,
+    };
+  }
+  return {
+    maxConcurrent: tier.maxConcurrent,
+    source: "tier",
+    tierDefault: tier.maxConcurrent,
+    customMaxConcurrent: null,
+    limit: MAX_CONCURRENT_LIMIT,
+  };
+}
+
+export function setQuotaTier(dataDir, tier) {
+  const quotaTier = normalizeQuotaTier(tier);
+  const settings = { ...readSettings(dataDir), quotaTier, updatedAt: new Date().toISOString() };
+  writeSettings(dataDir, settings);
   const active = getQuotaTierConfig(dataDir);
   return active.source === "env" ? { ...active, savedTier: quotaTier } : active;
+}
+
+export function setMaxConcurrent(dataDir, raw) {
+  const custom = normalizeMaxConcurrent(raw);
+  const settings = { ...readSettings(dataDir), updatedAt: new Date().toISOString() };
+  if (custom === null) delete settings.maxConcurrent;
+  else settings.maxConcurrent = custom;
+  writeSettings(dataDir, settings);
+  const active = getMaxConcurrentConfig(dataDir);
+  return active.source === "env" ? { ...active, savedMaxConcurrent: custom } : active;
 }

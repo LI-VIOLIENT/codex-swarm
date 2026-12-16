@@ -38,6 +38,9 @@
         },
         "swarm_dashboard": {
           "eager": true
+        },
+        "swarm_set_concurrency": {
+          "eager": true
         }
       }
     }
