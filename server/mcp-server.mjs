@@ -275,14 +275,14 @@ const TOOLS = [
         tasks: {
           type: "array",
           items: { type: "string" },
-          minItems: 1, maxItems: 24,
-          description: "Optional per-worker slice targets for parallel sharded fan-out (<name>-1..<k>). Hard global cap: 24 concurrent running workers.",
+          minItems: 1, maxItems: MAX_CONCURRENT_LIMIT,
+          description: `Optional per-worker slice targets for parallel sharded fan-out (<name>-1..<k>). Max ${MAX_CONCURRENT_LIMIT} targets.`,
         },
         n: {
           type: "integer",
           minimum: 1,
-          maximum: 24,
-          description: "Optional number of homogeneous worker copies (<name>-1..<n>). Hard global cap: 24 concurrent running workers.",
+          maximum: MAX_CONCURRENT_LIMIT,
+          description: `Optional number of homogeneous worker copies (<name>-1..<n>). Max ${MAX_CONCURRENT_LIMIT} copies.`,
         },
         wait: { type: "boolean", description: "If true, wait for spawned worker(s) to finish before returning (default false)." },
         timeoutSec: { type: "integer", minimum: 1, maximum: 145, description: "Max wait seconds when wait=true (default 90)." },
@@ -477,14 +477,14 @@ const TOOLS = [
         pipelineId: { type: "string", description: "Required for status, cancel and retry." },
         name: { type: "string" }, title: { type: "string" }, goal: { type: "string" }, cwd: { type: "string" },
         maxParallel: PARALLELISM,
-        nodes: { type: "array", minItems: 1, maxItems: 48, items: { $ref: "#/$defs/node" } },
+        nodes: { type: "array", minItems: 1, maxItems: MAX_CONCURRENT_LIMIT, items: { $ref: "#/$defs/node" } },
         fanOut: {
           type: "object", allOf: [{ $ref: "#/$defs/worker" }], required: ["prefix", "brief"],
-          description: "Supply exactly one of n or tasks. Maximum 48 nodes including reduce.",
+          description: `Supply exactly one of n or tasks. Maximum ${MAX_CONCURRENT_LIMIT} nodes including reduce.`,
           properties: {
             prefix: { type: "string", minLength: 1 },
-            n: { type: "integer", minimum: 1, maximum: 48 },
-            tasks: { type: "array", minItems: 1, maxItems: 48, items: { type: "string", minLength: 1 } },
+            n: { type: "integer", minimum: 1, maximum: MAX_CONCURRENT_LIMIT },
+            tasks: { type: "array", minItems: 1, maxItems: MAX_CONCURRENT_LIMIT, items: { type: "string", minLength: 1 } },
           },
         },
         reduce: { $ref: "#/$defs/node" },
@@ -729,11 +729,11 @@ function stopWorkers(dataDir, args) {
 
 async function queueSpawn(dataDir, args) {
   const { name, tasks, n, swarmId, contextId, title, goal, cwd, maxParallel } = args;
-  if (tasks !== undefined && (!Array.isArray(tasks) || !tasks.length || tasks.length > 24)) {
-    throw new Error("tasks must contain 1 to 24 targets.");
+  if (tasks !== undefined && (!Array.isArray(tasks) || !tasks.length || tasks.length > MAX_CONCURRENT_LIMIT)) {
+    throw new Error(`tasks must contain 1 to ${MAX_CONCURRENT_LIMIT} targets.`);
   }
-  if (n !== undefined && (!Number.isInteger(n) || n < 1 || n > 24)) {
-    throw new Error("n must be an integer between 1 and 24.");
+  if (n !== undefined && (!Number.isInteger(n) || n < 1 || n > MAX_CONCURRENT_LIMIT)) {
+    throw new Error(`n must be an integer between 1 and ${MAX_CONCURRENT_LIMIT}.`);
   }
   if (tasks && n !== undefined) throw new Error("Specify either n or tasks.");
   const worker = Object.fromEntries(Object.keys(WORKER_FIELDS).filter(k => k in args).map(k => [k, args[k]]));

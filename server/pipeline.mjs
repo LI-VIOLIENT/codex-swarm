@@ -28,7 +28,7 @@ const OCCUPIED = new Set(["dispatching", "running", "verifying"]);
 const ACTIVE_WORKER = new Set(["starting", "running", "cancelling"]);
 const ACTIVE = new Set(["pending", "ready", ...OCCUPIED, "awaiting_review"]);
 const UNSUCCESSFUL = new Set(["failed", "cancelled", "blocked"]);
-const MAX_NODES = 48;
+const MAX_NODES = MAX_CONCURRENT_LIMIT;
 const SERIALIZED = "Serialized non-Git directory writer";
 
 export function isWriteSandbox(s) {
@@ -186,7 +186,7 @@ function normalizeNode(n) {
 
 function normalizeDag(nodes) {
   if (!Array.isArray(nodes) || !nodes.length) throw new Error("Pipeline requires a non-empty 'nodes' array.");
-  if (nodes.length > MAX_NODES) throw new Error("Pipeline exceeds maximum of 48 nodes.");
+  if (nodes.length > MAX_NODES) throw new Error(`Pipeline exceeds maximum of ${MAX_NODES} nodes.`);
   const normalized = nodes.map(normalizeNode);
   const byId = new Map();
   const workers = new Set();
@@ -859,7 +859,9 @@ export function createPipeline(dataDir, { swarmId, name, nodes, fanOut, reduce, 
   const swarmTier = swarm.quotaTier == null ? null : QUOTA_TIERS[normalizeQuotaTier(swarm.quotaTier)];
   const tier = swarmTier ?? (globalTier.id === "unlimited" ? null : globalTier);
   const globalCap = getMaxConcurrent(dataDir, globalTier);
-  const parallel = maxParallel ?? (swarmTier ? Math.min(swarmTier.maxConcurrent, globalCap) : globalCap);
+  const parallel = maxParallel ?? (swarmTier && swarmTier.id !== "unlimited"
+    ? Math.min(swarmTier.maxConcurrent, globalCap)
+    : globalCap);
   for (const node of normalized) {
     node.reasoningEffort ||= swarm.defaultReasoningEffort || "medium";
     node.maxRevisions ??= node.verifyCmd ? (tier?.defaultMaxRevisions ?? 1) : 0;

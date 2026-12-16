@@ -791,14 +791,19 @@ function fleetKpis(data) {
 
 function renderTierSelect(data) {
   if (!Array.isArray(data.quotaTiers) || !data.quotaTiers.length) return "";
+  const isCustomCap = data.maxConcurrentConfig?.source === "settings";
+  const effectiveCap = data.maxConcurrent ?? data.quotaTier?.maxConcurrent ?? 24;
   const title = data.quotaTier?.source === "env"
     ? "当前由环境变量 CODEX_SWARM_TIER 锁定，修改将写入 settings.json，移除环境变量后生效"
-    : "切换全局额度档位，实际并发上限以旁边的并发数为准";
+    : "切换全局额度档位（会同时恢复该档位默认并发上限；右侧可重新自定义）";
   const selected = state.pendingTier ?? data.quotaTier?.id;
   const disabled = state.pendingTier || !state.connected || !state.canCallServer;
   return `<select id="tier-select" class="swarm-select" aria-label="全局额度档位" title="${title}" ${disabled ? "disabled" : ""}>
-    ${data.quotaTiers.map(({ id, shortLabel }) =>
-      `<option value="${esc(id)}"${id === selected ? " selected" : ""}>${esc(shortLabel)}</option>`).join("")}
+    ${data.quotaTiers.map(({ id, shortLabel }) => {
+      const baseName = shortLabel.split(" · ")[0];
+      const text = isCustomCap && id === selected ? `${baseName} · 自定义${effectiveCap}路` : shortLabel;
+      return `<option value="${esc(id)}"${id === selected ? " selected" : ""}>${esc(text)}</option>`;
+    }).join("")}
   </select>`;
 }
 
@@ -813,6 +818,7 @@ async function changeQuotaTier(tier) {
     // Keep the effective settings even if the following snapshot fails.
     if (result?.quotaTier) state.data.quotaTier = result.quotaTier;
     if (result?.maxConcurrent != null) state.data.maxConcurrent = result.maxConcurrent;
+    if (result?.maxConcurrentConfig) state.data.maxConcurrentConfig = result.maxConcurrentConfig;
     showToast(state.data.quotaTier?.source === "env"
       ? `已保存 ${choice.shortLabel}，移除 CODEX_SWARM_TIER 后生效`
       : `额度档位已切换至 ${choice.shortLabel}`);

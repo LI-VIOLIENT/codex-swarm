@@ -13,6 +13,7 @@ import {
   setMaxConcurrent,
   setQuotaTier,
 } from "../server/quota-tiers.mjs";
+import { createPipeline } from "../server/pipeline.mjs";
 import { createSwarm, getDashboardState, getMaxConcurrent, PLUGIN_ROOT } from "../server/swarm-core.mjs";
 
 function makeTempDir(t) {
@@ -81,6 +82,29 @@ test("custom maxConcurrent persists, validates 1..64, resets to tier default, an
     const reset = setMaxConcurrent(dir, null);
     assert.deepEqual([reset.maxConcurrent, reset.source, reset.customMaxConcurrent], [4, "tier", null]);
     assert.equal(getMaxConcurrent(dir), 4);
+
+    // Switching quota tier clears stale custom cap and applies the chosen tier default (Plan A).
+    setMaxConcurrent(dir, 64);
+    assert.equal(getMaxConcurrent(dir), 64);
+    setQuotaTier(dir, "pro100");
+    assert.deepEqual([getMaxConcurrent(dir), getMaxConcurrentConfig(dir).source], [12, "tier"]);
+
+    // Pipeline inside an explicit unlimited swarm follows custom global cap (64), while tighter swarm tier (plus) still caps at 4.
+    setMaxConcurrent(dir, 64);
+    const cwd = path.join(dir, "pipe-ws");
+    fs.mkdirSync(cwd, { recursive: true });
+    const swUnlim = createSwarm(dir, { cwd, title: "Unlim", quotaTier: "unlimited" });
+    const pUnlim = createPipeline(dir, {
+      swarmId: swUnlim.swarmId, name: "p-unlim",
+      nodes: [{ id: "a", brief: "check", sandbox: "read-only" }],
+    });
+    assert.equal(pUnlim.maxParallel, 64);
+    const swPlus = createSwarm(dir, { cwd, title: "Plus", quotaTier: "plus" });
+    const pPlus = createPipeline(dir, {
+      swarmId: swPlus.swarmId, name: "p-plus",
+      nodes: [{ id: "a", brief: "check", sandbox: "read-only" }],
+    });
+    assert.equal(pPlus.maxParallel, 4);
   } finally {
     if (prevCap === undefined) delete process.env.CODEX_SWARM_MAX_CONCURRENT;
     else process.env.CODEX_SWARM_MAX_CONCURRENT = prevCap;
@@ -283,12 +307,13 @@ test("dashboard inline concurrency controls update cap, support reset, and keep 
   await delay(0);
   assert.equal(el("topbar-slot").innerHTML, beforePollHtml);
 
-  // Commit change to 10 -> invokes swarm_set_concurrency({ maxConcurrent: 10 }) and renders reset button.
+  // Commit change to 10 -> invokes swarm_set_concurrency({ maxConcurrent: 10 }), syncs tier label, and renders reset button.
   doc.activeElement = null;
   for (const fn of listeners.change || []) fn({ target: { id: "cap-input", value: "10" } });
   await delay(0);
   assert.ok(calls.some((c) => c.name === "swarm_set_concurrency" && c.args.maxConcurrent === 10));
   assert.match(el("topbar-slot").innerHTML, /id="cap-input"[^>]*value="10"/);
+  assert.match(el("topbar-slot").innerHTML, /Unlimited · 自定义10路/);
   assert.match(el("topbar-slot").innerHTML, /id="btn-cap-reset"/);
 
   // Click reset -> invokes swarm_set_concurrency({ reset: true }) and restores 24 without reset button.

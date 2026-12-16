@@ -142,6 +142,8 @@ export function getMaxConcurrentConfig(dataDir = null, quotaTier = null) {
 export function setQuotaTier(dataDir, tier) {
   const quotaTier = normalizeQuotaTier(tier);
   const settings = { ...readSettings(dataDir), quotaTier, updatedAt: new Date().toISOString() };
+  // Explicitly selecting a tier applies that tier's default concurrency cap.
+  delete settings.maxConcurrent;
   writeSettings(dataDir, settings);
   const active = getQuotaTierConfig(dataDir);
   return active.source === "env" ? { ...active, savedTier: quotaTier } : active;
