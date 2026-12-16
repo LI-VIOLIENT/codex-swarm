@@ -90,6 +90,8 @@
       flex-shrink: 0;
       min-width: 0;
     }
+    #topbar-slot { display: contents; }
+    .topbar:has(#topbar-slot:empty) { display: none; }
     .brand {
       display: flex;
       align-items: center;
@@ -342,7 +344,7 @@
       flex-shrink: 0;
     }
     .st-running, .st-starting { background: #0ea5e9; }
-    .st-cancelling { background: var(--fg-warning); }
+    .st-paused, .st-cancelling { background: var(--fg-warning); }
     .st-waiting { background: #10b981; }
     .st-failed { background: #ef4444; }
     .st-killed { background: #9ca3af; }
@@ -821,6 +823,19 @@
       #app-shell { overflow-y: auto; }
       #content-slot { min-height: 320px; }
     }
+    @media (max-width: 420px) {
+      #swarm-select { flex: 1 0 100%; width: 100%; max-width: 100%; min-width: 0; }
+      .wc-top, .detail-head, .roster-nav { display: flex; flex-wrap: wrap; gap: 4px; }
+      .wc-name, .detail-head > * { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+      .wc-top .btn, .detail-head .btn { flex: none; }
+      #turn-select { flex: 0 1 96px; min-width: 0; }
+      .roster-nav .btn { flex: 1 0 auto; }
+      #app-shell { overflow-y: auto; }
+      #content-slot { min-height: 430px; }
+      .main { grid-template-rows: 180px minmax(0, 1fr); }
+      .composer { flex-wrap: wrap; }
+      #composer-model { flex-basis: 100%; max-width: 100%; }
+    }
     @media (prefers-reduced-motion: reduce) {
       .brand-dot.active { animation: none; }
       * { transition: none !important; }
@@ -829,7 +844,10 @@
 </head>
 <body>
   <div id="app-shell">
-    <div id="topbar-slot"></div>
+    <div class="topbar">
+      <select id="swarm-select" class="swarm-select" aria-label="切换蜂群" hidden></select>
+      <div id="topbar-slot"></div>
+    </div>
     <div id="kpi-slot"></div>
     <div id="content-slot">
       <div class="empty">

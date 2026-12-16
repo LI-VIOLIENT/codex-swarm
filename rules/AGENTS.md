@@ -3,21 +3,23 @@
 For Codex delegation, second opinions, reviews or parallel agents, use the `codex-swarm` MCP tools and skill.
 
 - **Adapt to active quota tier** from `swarm_status`. Check free global slots before each wave.
-  `plus` (4 slots) uses 1–4 workers at `medium`. `pro100` (12) uses 2–8 at `medium`, selectively `high`.
+  `plus` (4 slots) uses 1–4 workers at `medium`. `pro100` (12) uses 2–8 at `medium`.
   On both, avoid oversized batches and heavy multi-round Best-of-N, even when queuing is available.
-  `pro200` (20) uses 4–16 at `high` + `deep`. `pro500` (24) uses 6–20 at `high` to `xhigh`.
-  `unlimited` (24) runs all independent slices in parallel. Use `xhigh` and Best-of-N for hard decisions.
+  `pro200` (20) uses 4–16 at `medium` + `deep`. `pro500` (24) uses 6–20 at `medium` + `deep`.
+  `unlimited` (24) runs all independent slices in parallel. Use Best-of-N for hard decisions.
   Pass the chosen `quotaTier` to `swarm_create` to inherit effort, quality and pipeline defaults.
 - **Dispatch independent ready slices together within budget.** Define dependencies, checks and owners first.
   Use one worker for an atomic task, `tasks` for distinct slices and `n` for independent alternatives.
-  Pass explicit `swarmId` after `swarm_create` and optionally bind `contextId` per chat.
+  Pass the same `contextId` to `swarm_create`, `swarm_dashboard`, `swarm_status`, `swarm_board` and `swarm_read` to follow the active swarm in one conversation. Use explicit `swarmId` for targeted actions.
+  Prefer `isolatedContext: true` for independent slices to keep peer reports out of worker prompts.
   Use `queueIfBusy: true` on `swarm_spawn` for overflow and `maxParallel` to bound one pipeline.
-- **Set depth explicitly.** Honor user overrides. Prefer `model: "auto/gpt-6.3-astra"` (routing group).
-  Match `reasoningEffort` and `qualityProfile` to the tier. Reserve `exhaustive` for critical decisions.
+- **Choose reasoning depth.** Honor user overrides. Prefer `model: "auto/gpt-6.3-astra"` (routing group).
+  Every quota tier and preset defaults to `reasoningEffort: "medium"` for the best overall balance of capability and speed. Reserve explicit `high` or `xhigh` for difficult diagnosis, high-risk audits or complex architecture decisions. Reserve `exhaustive` for critical decisions.
   Select `preset` from `research`, `architect`, `implement`, `audit`, `judge`, `default`.
 - **Isolate writes.** Use `sandbox: "read-only"` for readers, critics and judges, `"workspace-write"` for authors.
-  With 2+ concurrent authors in one Git repo, every author must use `worktree: true` (managed), even on disjoint files.
-  Serialize writes if isolation is unavailable. Assign one integrator. When authors stop, check for overlapping paths
+  Concurrent write-capable workers automatically use managed worktrees in Git repositories. Outside Git, writers queue and run serially. Override this protection only with explicit `allowSharedCheckout: true` when sharing the checkout is intentional and safe.
+  Use non-interactive commands. Pass complete scripts or finite input, avoiding `python3 -i` and interactive `sys.stdin` loops that wait indefinitely.
+  Assign one integrator. When authors stop, check for overlapping paths
   with `swarm_artifact({ swarmId, action: "merge_check" })`. This read-only check never merges. Test the integrated result.
 - **Gate material changes.** Use `swarm_pipeline` with `dependsOn` and `inheritReports: true` for dependencies.
   Give the author a deterministic `verifyCmd` argv array. Assign a separate read-only `exec` critic with `reviewOf`.
@@ -26,6 +28,7 @@ For Codex delegation, second opinions, reviews or parallel agents, use the `code
   For Best-of-N, use `fanOut` with `isolatedContext: true` and a separate `reduce` judge with the same criteria.
 - **Preserve evidence.** Attach full reports via `fromWorkers` or `attachArtifacts`. Pin turns and read complete files.
   Treat board previews as pointers. Report sources, actual checks, boundary cases and gaps. Redact sensitive values.
+  Use `swarm_kill({ swarmId, name, pause: true })` to pause a worker and preserve its `threadId`. Resume a `paused` worker with `swarm_send` when `canResume` permits it.
   Reuse `waiting` workers via `swarm_send` for manual follow-ups outside active gate loops.
 - **Monitor without extra model quota & stream batches progressively.** Open `swarm_dashboard` and watch long jobs with background `--cli swarm_wait`.
   For **2+ parallel workers**, default to **`"mode":"any"`**. It ignores prior completions and groups finishes within `settleMs: 1500`.

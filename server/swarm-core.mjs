@@ -228,10 +228,63 @@ export function resolveExecutionOptions({ explicit = {}, previous = {}, swarm = 
   return {
     requestedModel,
     model: normalizeModelSelection(explicit.model || previous.model || requestedModel),
-    reasoningEffort: explicit.reasoningEffort || previous.reasoningEffort || swarm.defaultReasoningEffort || null,
+    reasoningEffort: explicit.reasoningEffort || previous.reasoningEffort || swarm.defaultReasoningEffort || "medium",
     qualityProfile: validateQualityProfile(explicit.qualityProfile ?? previous.qualityProfile ?? swarm.defaultQualityProfile),
     preset: validatePreset(explicit.preset ?? previous.preset ?? preset),
   };
+}
+
+export function isWriteSandbox(sandbox) {
+  return sandbox === "workspace-write" || sandbox === "danger-full-access";
+}
+
+export function resolveCanonicalPath(dir) {
+  try { return fs.realpathSync(dir); } catch { return path.resolve(dir); }
+}
+
+export function getGitCheckoutIdentity(cwd) {
+  const canonicalPath = resolveCanonicalPath(cwd);
+  const options = { cwd: canonicalPath, encoding: "utf8", env: buildChildEnv(), timeout: 3000 };
+  const info = spawnSync("git", ["rev-parse", "--git-common-dir", "--show-toplevel"], options);
+  const [common, root] = info.stdout?.split(/\r?\n/) || [];
+  if (info.status !== 0 || !common || !root) return { isGit: false, canonicalPath };
+  return {
+    isGit: true, commonDir: resolveCanonicalPath(path.resolve(canonicalPath, common)),
+    topLevel: resolveCanonicalPath(root),
+    hasHead: spawnSync("git", ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], options).status === 0,
+  };
+}
+
+export function findActiveWriterConflict(dataDir, targetCwd, opts = {}) {
+  return conflictForCheckout(dataDir, getGitCheckoutIdentity(targetCwd), opts);
+}
+
+function conflictForCheckout(dataDir, target, { excludeSwarmId, excludeWorkerName } = {}) {
+  const root = target.topLevel || target.canonicalPath;
+  for (const { meta, workers } of scanSwarms(dataDir)) {
+    for (const w of workers) {
+      if (!activeWorker(w) || !isWriteSandbox(w.sandbox)) continue;
+      if ((excludeSwarmId || excludeWorkerName) && (!excludeSwarmId || meta.swarmId === excludeSwarmId) &&
+          (!excludeWorkerName || w.name === excludeWorkerName)) continue;
+      const cwd = w.worktreePath || w.cwd;
+      if (!cwd) continue;
+      // Only probe Git for descendants that could be nested repositories.
+      // Linked worktrees share a common directory but have independent files.
+      const canonical = resolveCanonicalPath(cwd);
+      if (canonical === root || (target.isGit && canonical.startsWith(root + path.sep) &&
+          getGitCheckoutIdentity(canonical).topLevel === root)) {
+        return { swarmId: meta.swarmId, name: w.name, status: w.status, cwd, sandbox: w.sandbox };
+      }
+    }
+  }
+  return null;
+}
+
+function writerBusy(cwd, activeWriter, identity) {
+  const canonicalCwd = resolveCanonicalPath(cwd);
+  return Object.assign(new Error(`Writer checkout busy: ${canonicalCwd}`), {
+    code: identity.hasHead ? "WRITER_CHECKOUT_BUSY" : "NON_GIT_WRITER_BUSY", activeWriter, canonicalCwd,
+  });
 }
 
 export function isGitRepo(dirPath) {
@@ -495,7 +548,7 @@ export function createSwarm(dataDir, {
     schemaVersion: 3,
     ...(quotaTier !== undefined ? { quotaTier } : {}),
     defaultModel,
-    defaultReasoningEffort,
+    defaultReasoningEffort: defaultReasoningEffort || "medium",
     defaultQualityProfile,
     swarmId,
     title: (title || "Codex Swarm").trim(),
@@ -656,6 +709,13 @@ export function appendBoardPost(
     if (eventId) {
       const dup = existing.find((e) => e.eventId === eventId);
       if (dup) return dup;
+      // A draining runner can publish completion before reconciliation. A
+      // requested pause is a system event even if the CLI exited on SIGTERM.
+      if (kind === "error" && turn && WORKER_NAME_RE.test(from) &&
+          readJsonSafe(path.join(workerDir(dataDir, swarmId, from), `turn-${turn}.cancel`))?.mode === "pause") {
+        kind = "system";
+        body = `Pause requested for @${from} (turn ${turn}).`;
+      }
     }
     onSnapshot?.(existing);
     const nextSeq = existing.length > 0 ? existing[existing.length - 1].seq + 1 : 1;
@@ -706,9 +766,15 @@ export function mutateWorkerMeta(dataDir, swarmId, name, expected, patchFn) {
     const same = current && (patch.turnCount ?? current.turnCount) === current.turnCount &&
       (!Object.hasOwn(patch, "reservationId") || patch.reservationId === current.reservationId);
     const next = same ? { ...current, ...patch } : patch;
+    // Only the committing runner releases its PID before exit, after child close.
+    if (same && current.pauseRequested && activeWorker(current) && !activeWorker(next)) {
+      next.status = isPidAlive(next.runnerPid) || isPidAlive(current.codexPid) ? "cancelling" : "paused";
+      next.error = null;
+    }
     if (same && ((!activeWorker(current) && next.status !== current.status) ||
         ((current.cancelRequested || current.status === "cancelling") &&
-          next.status !== "killed" && next.status !== "cancelling"))) return { applied: false, current };
+          !["killed", "cancelling", "paused"].includes(next.status)))) return { applied: false, current };
+    if (next.status === "paused") next.cancelRequested = false;
     if (next.status !== "starting") {
       delete next.launchDeadlineMs;
       delete next.preparingPid;
@@ -721,11 +787,20 @@ export function mutateWorkerMeta(dataDir, swarmId, name, expected, patchFn) {
     if (!activeWorker(next)) {
       next.runnerPid = null;
       next.codexPid = null;
-      if (next.verifyStatus === "running") next.verifyStatus = next.status === "killed" ? "cancelled" : "failed";
+      if (next.verifyStatus === "running") next.verifyStatus = ["killed", "paused"].includes(next.status) ? "cancelled" : "failed";
     }
     writeJsonAtomic(file, next);
     return { applied: true, current: next };
   });
+}
+
+function receiptFields(receipt, meta) {
+  if (receipt.schemaVersion !== 2) return {};
+  return {
+    threadId: receipt.threadId ?? meta.threadId, usage: receipt.usage ?? null,
+    usageComplete: Boolean(receipt.usage && receipt.usageComplete !== false),
+    exitCode: receipt.exitCode, exitSignal: receipt.exitSignal, errorKind: receipt.errorKind,
+  };
 }
 
 function recoverWorker(meta, dir) {
@@ -735,25 +810,28 @@ function recoverWorker(meta, dir) {
     if (cancelling && meta.status !== "cancelling") return { ...meta, status: "cancelling" };
     return meta.status === "starting" ? { ...meta, status: "running" } : meta;
   }
-  if (!cancelling && !meta.runnerPid && !meta.codexPid) {
-    if (meta.preparingPid && isPidAlive(meta.preparingPid)) return meta;
-    const deadline = meta.launchDeadlineMs ?? (Date.parse(meta.startedAt) + STARTING_GRACE_MS);
-    if (Date.now() < deadline) return meta;
-  }
   const turn = meta.turnCount || 1;
   const receipt = readJsonSafe(path.join(dir, `turn-${turn}.result.json`));
   const committed = receipt?.turn === turn && (receipt.reservationId ?? null) === (meta.reservationId ?? null) &&
     (receipt.dispatchId ?? null) === (meta.dispatchId ?? null);
+  if (!committed && !cancelling && !meta.runnerPid && !meta.codexPid) {
+    if (meta.preparingPid && isPidAlive(meta.preparingPid)) return meta;
+    const deadline = meta.launchDeadlineMs ?? (Date.parse(meta.startedAt) + STARTING_GRACE_MS);
+    if (Date.now() < deadline) return meta;
+  }
   const success = committed && receipt.outcome === "succeeded" && receipt.reportArtifactId && receipt.reportSha256;
-  const status = cancelling || (committed && receipt.outcome === "killed") ? "killed" : success ? "waiting" : "failed";
+  const status = meta.pauseRequested || (committed && receipt.outcome === "paused") ? "paused" :
+    cancelling || (committed && receipt.outcome === "killed") ? "killed" : success ? "waiting" : "failed";
   const error = meta.status === "starting" ? "Worker runner failed to start within launch grace window."
     : "Worker runner process exited unexpectedly without updating status.";
   const recovered = {
     ...meta, status, runnerPid: null, codexPid: null, retrying: false, nextRetryAt: null,
+    ...(status === "paused" ? { cancelRequested: false } : {}),
     finishedAt: (committed && receipt.finishedAt) || nowIso(),
     verifyStatus: committed ? receipt.verifyStatus : meta.verifyStatus === "running" ?
       (cancelling ? "cancelled" : "failed") : meta.verifyStatus,
     ...(committed ? {
+      ...receiptFields(receipt, meta),
       reportArtifactId: receipt.reportArtifactId, reportSha256: receipt.reportSha256, verifyExitCode: receipt.verifyExitCode,
     } : {}),
     error: status === "failed" ? meta.error || error : null,
@@ -808,36 +886,42 @@ export function listWorkers(dataDir, swarmId, { mutate = false } = {}) {
 }
 
 /**
- * Filter board messages relevant to `workerName` (recipient-scoped, oldest-first within budget).
- * Returns `{ selected, lastDeliveredSeq, omittedCount }` so the caller NEVER advances past
- * unread eligible messages!
+ * Spend the budget in priority order, then render in chronological order.
+ * Track out-of-order deliveries separately until the cursor catches up.
  */
-export function selectBoardPostsForWorker(allPosts, workerName, { sinceSeq = 0, maxPosts = 10, maxChars = 6000, isolatedContext = false } = {}) {
+export function selectBoardPostsForWorker(allPosts, workerName, {
+  sinceSeq = 0, maxPosts = 10, maxChars = 6000, isolatedContext = false, deliveredAhead = [],
+} = {}) {
+  const delivered = new Set(deliveredAhead);
   const eligible = allPosts.filter((p) => {
-    if ((p.seq || 0) <= sinceSeq || p.kind === "candidate") return false;
+    if ((p.seq || 0) <= sinceSeq || delivered.has(p.seq) || p.kind === "candidate") return false;
     if (isolatedContext && p.kind === "report" && p.from !== "coordinator" && p.from !== workerName) return false;
     // Include broadcasts, coordinator decisions/system notes, directed mail to this worker, or peer reports
     if (p.to === "all" || p.to === workerName) return true;
-    if (p.kind === "decision" || p.kind === "system") return true;
     if (p.kind === "report" && p.from !== workerName) return true;
     return false;
   });
 
+  const priority = (p) => p.to === workerName || p.kind === "decision";
+  const ranked = [...eligible.filter(priority), ...eligible.filter(p => !priority(p))];
   const selected = [];
   let usedChars = 0;
-  for (const post of eligible) {
+  for (const post of ranked) {
     if (selected.length >= maxPosts) break;
-    const est = Math.min((post.body || "").length, 550) + 140;
-    if (selected.length > 0 && usedChars + est > maxChars) break;
+    const est = formatBoardLine(post, 500).length + 1;
+    if (usedChars + est > maxChars) break;
     selected.push(post);
+    delivered.add(post.seq);
     usedChars += est;
   }
 
-  const lastDeliveredSeq =
-    selected.length > 0 ? selected[selected.length - 1].seq : sinceSeq;
+  selected.sort((a, b) => a.seq - b.seq);
+  const firstUnread = eligible.find(p => !delivered.has(p.seq));
+  const lastDeliveredSeq = firstUnread ? firstUnread.seq - 1 : allPosts.at(-1)?.seq ?? sinceSeq;
   return {
     selected,
-    lastDeliveredSeq,
+    lastDeliveredSeq: Math.max(sinceSeq, lastDeliveredSeq),
+    deliveredAhead: [...delivered].filter(seq => seq > lastDeliveredSeq),
     omittedCount: Math.max(0, eligible.length - selected.length),
   };
 }
@@ -957,6 +1041,29 @@ function turnOptions(opts, previous, swarm) {
   };
 }
 
+function sumUsage(...reports) {
+  const totals = {};
+  for (const report of reports) {
+    for (const [key, value] of Object.entries(report || {})) {
+      if (Number.isFinite(value)) totals[key] = (totals[key] || 0) + value;
+    }
+  }
+  return Object.keys(totals).length ? totals : null;
+}
+
+function hasCompleteUsage(w) {
+  return w.cumulativeUsageComplete !== false && w.usageComplete !== false && Object.values(w.usage || {}).some(Number.isFinite);
+}
+
+function usageSummary(workers) {
+  const reports = workers.map(w => sumUsage(w.cumulativeUsage, w.usage)).filter(Boolean);
+  return {
+    currentReportedWorkers: workers.filter(w => w.usage != null).length, cumulativeReportedWorkers: reports.length,
+    cumulativeUsage: sumUsage(...reports), reportedWorkers: reports.length, totalWorkers: workers.length,
+    usageStatus: !reports.length ? "pending" : workers.every(hasCompleteUsage) ? "reported" : "partial",
+  };
+}
+
 function reserveTurn(dataDir, swarmId, fields, previous, expectedTurn) {
   const { name } = fields;
   const turnCount = previous ? (previous.turnCount || 1) + 1 : 1;
@@ -972,7 +1079,10 @@ function reserveTurn(dataDir, swarmId, fields, previous, expectedTurn) {
       ...fields, schemaVersion: 3, swarmId, turnCount, status: "starting",
       reservationId: crypto.randomBytes(12).toString("hex"), preparingPid: process.pid,
       createdAt: current?.createdAt || startedAt, startedAt, finishedAt: null,
-      runnerPid: null, codexPid: null, cancelRequested: false,
+      runnerPid: null, codexPid: null, cancelRequested: false, pauseRequested: false,
+      cancelFile: `${prefix}.cancel`,
+      cumulativeUsage: sumUsage(current?.cumulativeUsage, current?.usage),
+      cumulativeUsageComplete: !current || hasCompleteUsage(current),
       exitCode: null, exitSignal: null, usage: null, usageComplete: false, attemptsStarted: 0,
       retrying: false, retryCount: 0, retryMax: null, lastRetryReason: null,
       retryHistory: [], retryKind: null, retryStrategy: null, nextRetryAt: null,
@@ -1009,6 +1119,10 @@ function prepareTurn(dataDir, swarm, slot, brief, codexBin, isResume) {
   const cwd = workspace?.actualCwd || meta.cwd;
   if (!fs.existsSync(cwd)) throw new Error(`Worker cwd does not exist: ${cwd}`);
   const sinceSeq = meta.lastBoardSeqDelivered ?? meta.lastBoardSeqSeen ?? 0;
+  if (!isResume && meta.autoWorktree) {
+    appendBoardPost(dataDir, swarmId, { from: "coordinator", to: name, kind: "system",
+      body: "Concurrent writers detected. Automatically isolated this worker in a managed Git worktree." });
+  }
   let delivery;
   // Select and append in the same board transaction. A concurrent post cannot
   // fall between the snapshot and our own brief and get skipped by the cursor.
@@ -1017,7 +1131,9 @@ function prepareTurn(dataDir, swarm, slot, brief, codexBin, isResume) {
     body: sliceTarget && !isResume ? `${brief}\n\n[Slice]: ${sliceTarget}` : brief,
     attachments: attachments.map(({ artifactId, swarmId, sha256, bytes }) => ({ artifactId, swarmId, sha256, bytes })),
   }, (posts) => {
-    delivery = selectBoardPostsForWorker(posts, name, { sinceSeq, isolatedContext: meta.isolatedContext });
+    delivery = selectBoardPostsForWorker(posts, name, {
+      sinceSeq, isolatedContext: meta.isolatedContext, deliveredAhead: meta.boardDeliveredAhead,
+    });
   });
   const prompt = buildWorkerPrompt({
     ...meta, swarm: { ...swarm, cwd }, workerName: name, brief, isResume,
@@ -1026,14 +1142,16 @@ function prepareTurn(dataDir, swarm, slot, brief, codexBin, isResume) {
   const promptPath = path.join(workerDir(dataDir, swarmId, name), `turn-${turn}.prompt.md`);
   fs.writeFileSync(promptPath, prompt + "\n", "utf8");
   slot.patch = {
-    workspace, cwd, briefBoardSeq: isResume ? meta.briefBoardSeq : entry.seq,
+    workspace, cwd, worktreePath: workspace?.worktreeRoot || meta.worktreePath || null,
+    briefBoardSeq: isResume ? meta.briefBoardSeq : entry.seq,
+    boardDeliveredAhead: delivery.omittedCount ? [...delivery.deliveredAhead, entry.seq] : [],
     lastBoardSeqDelivered: delivery.omittedCount ? delivery.lastDeliveredSeq : entry.seq,
     lastBoardSeqSeen: entry.seq,
   };
   const spec = {
     schemaVersion: 3, dataDir, swarmId, name, turn, reservationId: meta.reservationId,
     action: isResume ? "resume" : meta.mode === "review" ? "review" : "exec",
-    threadId: meta.threadId, codexBin, cwd, workspace, promptPath, attachments, sliceTarget,
+    threadId: meta.threadId, codexBin, cwd, workspace, promptPath, attachments, sliceTarget, cancelFile: meta.cancelFile,
     worktree: workspace?.provider === "codex",
   };
   for (const key of ["requestedCwd", "sandbox", "model", "requestedModel", "reasoningEffort", "profile", "addDirs",
@@ -1116,7 +1234,7 @@ export function spawnWorkers(dataDir, opts) {
   const fields = {
     ...execution, cwd, requestedCwd: cwd, mode: opts.mode || "exec", sandbox: opts.sandbox || "read-only",
     role: opts.role || (opts.mode === "review" ? "code-reviewer" : "codex-worker"),
-    worktree, worktreeStrategy: worktree ? provider : null,
+    worktree, worktreeStrategy: worktree ? provider : null, autoWorktree: provider === "managed" && opts.autoWorktree === true,
     workspace: { provider, resolution: provider === "codex" ? "cli_managed" : "verified",
       requestedCwd: cwd, actualCwd: cwd, branch: null, baseCommit: null },
     profile: opts.profile || null, addDirs: Array.isArray(opts.addDirs) ? opts.addDirs : [],
@@ -1126,14 +1244,39 @@ export function spawnWorkers(dataDir, opts) {
   };
   // queueIfBusy requests are compiled to pipelines by the MCP layer. Direct fan-out is atomic.
   const reserved = withFileLock(path.join(dataDir, ".budget.lock"), () => {
+    const isolate = isWriteSandbox(fields.sandbox) && opts.allowSharedCheckout !== true;
+    if (isolate && !worktree) {
+      const identity = getGitCheckoutIdentity(cwd);
+      const conflict = conflictForCheckout(dataDir, identity);
+      if (conflict || size >= 2 || opts.batchWritersOnSameRepo >= 2) {
+        if (!identity.hasHead) throw writerBusy(cwd, conflict, identity);
+        fields.autoWorktree = true;
+        fields.worktree = true;
+        fields.worktreeStrategy = "managed";
+        fields.workspace.provider = "managed";
+      }
+    }
     assertConcurrencyBudget(dataDir, plan.length);
     const slots = [];
     try {
       for (const item of plan) {
         const previous = reconcileWorker(dataDir, swarmId, item.name, { mutate: true });
         if (activeWorker(previous)) throw new Error(`Worker "${item.name}" is already running.`);
-        if (previous?.status === "waiting") throw new Error(`Worker "${item.name}" already exists and is waiting. Use swarm_send.`);
-        slots.push(reserveTurn(dataDir, swarmId, { ...fields, ...item }, previous, opts.expectedTurn));
+        const retryPaused = previous?.status === "paused" && !previous.threadId &&
+          !isPidAlive(previous.runnerPid) && !isPidAlive(previous.codexPid) &&
+          opts.expectedTurn === previous.turnCount + 1 && opts.pipelineRef?.pipelineId && opts.pipelineRef.nodeId &&
+          previous.pipelineRef?.pipelineId === opts.pipelineRef.pipelineId && previous.pipelineRef.nodeId === opts.pipelineRef.nodeId;
+        if (previous?.status === "waiting" || (previous?.status === "paused" && !retryPaused)) {
+          throw new Error(`Worker "${item.name}" already exists and is ${previous.status}. Use swarm_send.`);
+        }
+        const worktreePath = fields.worktreeStrategy === "managed"
+          ? path.resolve(dataDir, "worktrees", swarmId, item.name) : null;
+        if (isolate && worktreePath && fs.existsSync(worktreePath)) {
+          const identity = getGitCheckoutIdentity(worktreePath);
+          const conflict = conflictForCheckout(dataDir, identity);
+          if (conflict) throw writerBusy(worktreePath, conflict, identity);
+        }
+        slots.push(reserveTurn(dataDir, swarmId, { ...fields, ...item, worktreePath }, previous, opts.expectedTurn));
       }
       return slots;
     } catch (err) {
@@ -1201,7 +1344,7 @@ export function sendToWorker(dataDir, opts) {
   if (!message || !String(message).trim()) throw new Error("message is required.");
   const swarm = resolveSwarm(dataDir, opts.swarmId, null, { contextId });
   const { swarmId } = swarm;
-  const previous = reconcileWorker(dataDir, swarmId, name, { mutate: false });
+  const previous = reconcileWorker(dataDir, swarmId, name);
   if (!previous) throw new Error(`Worker "${name}" not found in swarm "${swarmId}".`);
   const fields = {
     ...previous, ...turnOptions(opts, previous, swarm), sliceTarget: opts.sliceTarget ?? previous.sliceTarget ?? null,
@@ -1210,10 +1353,18 @@ export function sendToWorker(dataDir, opts) {
   const codexBin = resolveCodexBin();
   const slot = withFileLock(path.join(dataDir, ".budget.lock"), () => {
     assertResumeAllowed(dataDir, swarmId, name, opts, previous);
-    if (activeWorker(previous)) throw new Error(`Worker "${name}" is currently running. Wait for it to finish before sending a follow-up.`);
+    if (activeWorker(previous) || isPidAlive(previous.runnerPid) || isPidAlive(previous.codexPid)) {
+      throw new Error(`Worker "${name}" is currently running. Wait for it to finish before sending a follow-up.`);
+    }
     if (previous.status === "killed") throw new Error(`Worker "${name}" was killed and cannot be resumed. Spawn a new worker instead.`);
     if (!previous.threadId) throw new Error(`Worker "${name}" has no recorded Codex threadId (turn 1 may have failed before thread.started).`);
     if (!fs.existsSync(previous.cwd)) throw new Error(`Worker "${name}" checkout directory no longer exists: ${previous.cwd}`);
+    if (isWriteSandbox(previous.sandbox) && opts.allowSharedCheckout !== true) {
+      const cwd = previous.worktreePath || previous.cwd;
+      const identity = getGitCheckoutIdentity(cwd);
+      const conflict = conflictForCheckout(dataDir, identity, { excludeSwarmId: swarmId, excludeWorkerName: name });
+      if (conflict) throw writerBusy(cwd, conflict, identity);
+    }
     assertConcurrencyBudget(dataDir, 1);
     return reserveTurn(dataDir, swarmId, fields, previous, opts.expectedTurn);
   });
@@ -1234,11 +1385,12 @@ function completedTurn(dataDir, swarmId, initial, latest) {
   const receipt = readJsonSafe(`${prefix}.result.json`);
   if (receipt?.turn !== turn || (receipt.reservationId ?? null) !== reservationId ||
       (initial.dispatchId && initial.dispatchId !== receipt.dispatchId) ||
-      !["succeeded", "failed", "killed", "cancelled"].includes(receipt.outcome)) return null;
+      !["succeeded", "failed", "killed", "cancelled", "paused"].includes(receipt.outcome)) return null;
   const handoff = readJsonSafe(`${prefix}.handoff.json`);
-  const status = receipt.outcome === "succeeded" ? "waiting" : receipt.outcome === "failed" ? "failed" : "killed";
+  const status = receipt.outcome === "paused" || readJsonSafe(`${prefix}.cancel`)?.mode === "pause" ? "paused" :
+    receipt.outcome === "succeeded" ? "waiting" : receipt.outcome === "failed" ? "failed" : "killed";
   return {
-    ...initial, status, turnCount: turn, runnerPid: null, codexPid: null, retrying: false, nextRetryAt: null,
+    ...initial, ...receiptFields(receipt, initial), status, turnCount: turn, runnerPid: null, codexPid: null, retrying: false, nextRetryAt: null,
     finishedAt: receipt.finishedAt, verifyStatus: receipt.verifyStatus ?? null, verifyExitCode: receipt.verifyExitCode ?? null,
     reportArtifactId: receipt.reportArtifactId ?? null, reportSha256: receipt.reportSha256 ?? null,
     lastSummary: handoff?.summary ?? null, error: status === "failed" ? handoff?.summary || "Worker failed" : null,
@@ -1450,7 +1602,15 @@ function killVerifiedPid(pid, identity) {
   }
 }
 
-export function killWorkers(dataDir, { swarmId, name, all = false }) {
+export function killWorker(dataDir, swarmId, name, { pause = false } = {}) {
+  return killWorkers(dataDir, { swarmId, name, pause });
+}
+
+export function pauseWorker(dataDir, swarmId, name) {
+  return killWorker(dataDir, swarmId, name, { pause: true });
+}
+
+export function killWorkers(dataDir, { swarmId, name, all = false, pause = false }) {
   const swarm = resolveSwarm(dataDir, swarmId);
   const workers = listWorkers(dataDir, swarm.swarmId, { mutate: true });
 
@@ -1458,7 +1618,7 @@ export function killWorkers(dataDir, { swarmId, name, all = false }) {
   if (all) {
     targets = workers.filter(activeWorker);
     if (targets.length === 0) {
-      return { swarm, killed: [], cancelling: [], skippedUnverified: [], preservedCount: workers.length };
+      return { swarm, killed: [], paused: [], cancelling: [], skippedUnverified: [], preservedCount: workers.length };
     }
   } else {
     const found = workers.find((w) => w.name === name);
@@ -1474,6 +1634,7 @@ export function killWorkers(dataDir, { swarmId, name, all = false }) {
   }
 
   const killed = [];
+  const paused = [];
   const cancelling = [];
   const skippedUnverified = [];
   for (const w of targets) {
@@ -1487,9 +1648,6 @@ export function killWorkers(dataDir, { swarmId, name, all = false }) {
     };
     const requested = mutateWorkerMeta(dataDir, swarm.swarmId, w.name, w, (current) => {
       if (!activeWorker(current)) return null;
-      if (!isPidAlive(current.runnerPid) && !isPidAlive(current.codexPid)) {
-        return { status: "killed", finishedAt: nowIso(), error: "Cancelled before launch completed." };
-      }
       if (current.cancelRequested || current.status === "cancelling") {
         cancelling.push(w.name);
         return null;
@@ -1499,14 +1657,19 @@ export function killWorkers(dataDir, { swarmId, name, all = false }) {
         skippedUnverified.push(w.name);
         return null;
       }
+      if (pause) fs.writeFileSync(current.cancelFile || path.join(dir, `turn-${turn}.cancel`), '{"mode":"pause"}\n');
+      if (!isPidAlive(current.runnerPid) && !isPidAlive(current.codexPid)) {
+        return { status: pause ? "paused" : "killed", finishedAt: nowIso(),
+          error: pause ? null : "Cancelled before launch completed." };
+      }
       // Leave the slot occupied while processes drain. A runner cannot publish
       // a successful result or start another attempt after this commit.
-      return { cancelRequested: true, retrying: false, nextRetryAt: null };
+      return { cancelRequested: true, pauseRequested: pause, retrying: false, nextRetryAt: null };
     });
     if (!requested.applied) continue;
     const cur = requested.current;
-    if (cur.status === "killed") {
-      killed.push(w.name);
+    if (!activeWorker(cur)) {
+      (cur.status === "paused" ? paused : killed).push(w.name);
       continue;
     }
     killVerifiedPid(cur.codexPid, codex);
@@ -1516,6 +1679,7 @@ export function killWorkers(dataDir, { swarmId, name, all = false }) {
     const stopped = reconcileWorker(dataDir, swarm.swarmId, w.name);
     if (stopped?.reservationId !== cur.reservationId || stopped?.turnCount !== cur.turnCount) continue;
     if (stopped.status === "killed") killed.push(w.name);
+    else if (stopped.status === "paused") paused.push(w.name);
     else if (stopped.cancelRequested) cancelling.push(w.name);
   }
 
@@ -1532,7 +1696,7 @@ export function killWorkers(dataDir, { swarmId, name, all = false }) {
       `Refused to signal unverified PID for worker "${skippedUnverified[0]}" (process identity did not match expected swarm/worker/turn).`
     );
   }
-  return { swarm, killed, cancelling, skippedUnverified };
+  return { swarm, killed, paused, cancelling, skippedUnverified };
 }
 
 function createEmptyParseState() {
@@ -1669,8 +1833,10 @@ function ingestEventLine(st, line) {
       }
     } else if (item.type === "error" && typeof item.message === "string") {
       if (!item.message.includes("is ignoring")) {
-        st.timeline.push({ id: itemId, kind: "error", label: "Error", detail: item.message.slice(0, 260) });
-        st.latestActivity = `Error: ${item.message.slice(0, 90)}`;
+        const warning = item.message.trimStart().startsWith("Under-development features enabled:");
+        const label = warning ? "Warning" : "Error";
+        st.timeline.push({ id: itemId, kind: warning ? "warning" : "error", label, detail: item.message.slice(0, 260) });
+        st.latestActivity = `${label}: ${item.message.slice(0, 90)}`;
       }
     }
   } else if (ev.type === "swarm.retry") {
@@ -1921,8 +2087,11 @@ function stallInfo(w, lastProgressAt, activeCommandCount, now) {
   }
   if (w.retrying && (!w.nextRetryAt || now < Date.parse(w.nextRetryAt) + 30_000)) return ok;
   if (w.verifyStatus === "running" || silenceSec < 300) return ok;
+  if (activeCommandCount > 0 && silenceSec >= 900) {
+    return { level: "critical", reason: "Long-running silent command (>15m, possible hang)", silenceSec };
+  }
   return {
-    level: silenceSec >= 900 && !activeCommandCount ? "critical" : "warning", silenceSec,
+    level: silenceSec >= 900 ? "critical" : "warning", silenceSec,
     reason: activeCommandCount ? "Long-running command" : "No recent worker progress",
   };
 }
@@ -1944,7 +2113,8 @@ function dashboardWorker(w, meta, node, now) {
     swarmId: meta.swarmId, swarmTitle: meta.title, name: w.name, role: w.role || "worker", status: w.status,
     mode: w.mode || "exec", sandbox: w.sandbox || "read-only", worktree: Boolean(w.worktree),
     branch: w.workspace?.branch || null, model: w.model || null, requestedModel: w.requestedModel || null,
-    reasoningEffort: w.reasoningEffort || null, preset: w.preset || "default", qualityProfile: w.qualityProfile || "standard",
+    reasoningEffort: w.reasoningEffort || meta.defaultReasoningEffort || "medium",
+    preset: w.preset || "default", qualityProfile: w.qualityProfile || "standard",
     turnCount: w.turnCount || 1, startedAt: w.startedAt || null,
     retryCount: w.retryCount || 0, retryMax: w.retryMax ?? lastRetry?.maxRetries ?? 3,
     retrying: active && Boolean(w.retrying), retryKind: w.retryKind || lastRetry?.kind || null,
@@ -1958,21 +2128,42 @@ function dashboardWorker(w, meta, node, now) {
       : w.lastSummary || parsed.latestFinalAnswer || parsed.latestActivity || w.error || "",
     lastEventAt: parsed.lastEventAt || w.lastEventAt || w.finishedAt || w.startedAt || null,
     pipelineRef: w.pipelineRef || null, quality, verifyStatus: w.verifyStatus || node?.lastVerify?.status || null,
-    canResume: !active && w.status !== "killed" && Boolean(w.threadId) && (!w.cwd || fs.existsSync(w.cwd)),
+    canResume: !active && w.status !== "killed" && Boolean(w.threadId) && !isPidAlive(w.runnerPid) &&
+      !isPidAlive(w.codexPid) && (!w.cwd || fs.existsSync(w.cwd)),
     filesChangedCount: parsed.filesChanged.length,
   };
 }
 
-export function getDashboardState(dataDir, { swarmId } = {}) {
+export function getDashboardState(dataDir, swarmIdOrOpts = {}) {
+  const { swarmId = null, contextId = null, swarmLimit = 60 } =
+    typeof swarmIdOrOpts === "string" ? { swarmId: swarmIdOrOpts } : swarmIdOrOpts || {};
   const now = Date.now();
   const quotaTier = getQuotaTierConfig(dataDir);
   const maxConcurrent = getMaxConcurrent(dataDir, quotaTier);
   const snapshot = scanSwarms(dataDir);
   const activeSwarmId = getActiveSwarmId(dataDir);
-  const selected = snapshot.find(({ meta }) => meta.swarmId === swarmId) ||
-    snapshot.find(({ meta }) => meta.swarmId === activeSwarmId) || snapshot[0];
-  const swarms = snapshot.slice(0, 30).map(swarmSummary);
-  if (selected && !swarms.some((s) => s.swarmId === selected.meta.swarmId)) swarms.unshift(swarmSummary(selected));
+  const lookup = id => snapshot.find(({ meta }) => meta.swarmId === id);
+  const context = contextId != null ? lookup(getContextSwarmId(dataDir, contextId)) : null;
+  const contextSwarmId = context?.meta.swarmId ?? null;
+  let selected, selectionSource;
+  if (swarmId != null) {
+    selected = lookup(swarmId);
+    selectionSource = selected ? "explicit" : "explicit_missing";
+  } else if (contextId != null) {
+    selected = context;
+    selectionSource = context ? "context" : "context_unbound";
+  } else {
+    selected = lookup(activeSwarmId) || snapshot[0];
+    selectionSource = selected && selected.meta.swarmId === activeSwarmId ? "global_active" : "latest";
+  }
+  const limit = Number.isInteger(swarmLimit) && swarmLimit > 0 ? swarmLimit : 60;
+  const included = new Set([selected, context].filter(Boolean));
+  for (const entry of snapshot) {
+    if (included.size >= limit) break;
+    included.add(entry);
+  }
+  const swarms = snapshot.filter(entry => included.has(entry)).map(swarmSummary);
+  const usage = usageSummary(selected?.workers || []);
   const globalRunning = [], fleet = [], queue = [], alerts = [];
   let currentSwarm = null;
   const fleetStats = {
@@ -2038,6 +2229,8 @@ export function getDashboardState(dataDir, { swarmId } = {}) {
       snapshots.set(w.name, git);
       roster.push({
         ...row, workspace: w.workspace || null, cwd: w.cwd, threadId: w.threadId, createdAt: w.createdAt,
+        autoWorktree: Boolean(w.autoWorktree), worktreePath: w.worktreePath ?? null,
+        cumulativeUsage: sumUsage(w.cumulativeUsage, w.usage), usageStatus: usageSummary([w]).usageStatus,
         finishedAt: w.finishedAt, exitCode: w.exitCode, usage: w.usage, usageComplete: w.usageComplete ?? null,
         error: w.error, filesChangedCount: git?.counts?.totalFiles ?? row.filesChangedCount,
         gitSummary: git?.isGit ? { branch: git.branch, dirty: git.dirty, statusKnown: git.statusKnown,
@@ -2046,11 +2239,13 @@ export function getDashboardState(dataDir, { swarmId } = {}) {
       });
     }
     if (entry === selected) {
-      const board = readBoard(dataDir, id, { limit: 80 }).map((p) => ({
+      const posts = readBoard(dataDir, id, { limit: 0 });
+      const board = posts.slice(-80).map((p) => ({
         ...p, body: p.body.length > 2000 ? `${p.body.slice(0, 2000)}... [truncated]` : p.body,
       }));
       currentSwarm = {
         meta, workers: roster, board, artifacts: catalog.artifacts,
+        totalBoardPosts: posts.length, boardTruncated: posts.length > board.length, ...usage,
         pipelines: pipelines.slice(0, 15), worktreeOverview: worktreeOverview(snapshots),
       };
     }
@@ -2062,6 +2257,11 @@ export function getDashboardState(dataDir, { swarmId } = {}) {
     schemaVersion: 4, generatedAt: nowIso(), maxConcurrent, globalRunningCount: globalRunning.length,
     quotaTier, quotaTiers: listQuotaTiers(),
     globalRunning, fleet, fleetStats, queue, recentAlerts, activeSwarmId,
+    selectionSource, contextId, contextSwarmId, requestedSwarmId: swarmId,
+    selectionError: selectionSource === "explicit_missing" ? "SWARM_NOT_FOUND" : null,
+    selectedSwarm: selected ? swarmSummary(selected) : null,
+    totalSwarms: snapshot.length, swarmsTruncated: snapshot.length > swarms.length,
+    totalBoardPosts: currentSwarm?.totalBoardPosts ?? 0, boardTruncated: currentSwarm?.boardTruncated ?? false, ...usage,
     selectedSwarmId: selected?.meta.swarmId ?? null, swarms, currentSwarm, availableModels: listAvailableModels(),
   };
 }

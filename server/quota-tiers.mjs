@@ -18,19 +18,19 @@ export const QUOTA_TIERS = Object.freeze({
   pro200: Object.freeze({
     id: "pro200", label: "Pro ($200/mo)", shortLabel: "Pro $200 · 20路",
     maxConcurrent: 20, recommendedFanOut: "4-16",
-    defaultReasoningEffort: "high", defaultQualityProfile: "deep",
+    defaultReasoningEffort: "medium", defaultQualityProfile: "deep",
     defaultMaxRevisions: 2, defaultMaxReviewRounds: 2, allowBestOfN: true, autoCritic: true,
   }),
   pro500: Object.freeze({
     id: "pro500", label: "Pro ($500/mo)", shortLabel: "Pro $500 · 24路",
     maxConcurrent: 24, recommendedFanOut: "6-20",
-    defaultReasoningEffort: "high", defaultQualityProfile: "deep",
+    defaultReasoningEffort: "medium", defaultQualityProfile: "deep",
     defaultMaxRevisions: 2, defaultMaxReviewRounds: 2, allowBestOfN: true, autoCritic: true,
   }),
   unlimited: Object.freeze({
     id: "unlimited", label: "Unlimited / Pool", shortLabel: "Unlimited · 24路",
     maxConcurrent: 24, recommendedFanOut: "all independent slices (up to 24)",
-    defaultReasoningEffort: "high", defaultQualityProfile: "deep",
+    defaultReasoningEffort: "medium", defaultQualityProfile: "deep",
     defaultMaxRevisions: 2, defaultMaxReviewRounds: 3, allowBestOfN: true, autoCritic: true,
   }),
 });

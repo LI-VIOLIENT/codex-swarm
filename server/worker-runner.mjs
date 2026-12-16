@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
 import { publishWorkerReport, sha256Buffer } from "./artifacts.mjs";
 import { captureGitSnapshot } from "./git-state.mjs";
 import { runVerification } from "./verify.mjs";
@@ -21,19 +22,14 @@ const MAX_RETRIES_CAP = 6;
 const RESUME_CONTINUATION_PROMPT =
   "[System Auto-Retry] Your previous Codex turn was interrupted mid-execution by a transient upstream error. Continue seamlessly from where you left off and finish the original assignment. Verify current workspace state before acting and do not repeat already-completed edits.";
 
-const QUOTA_ERROR_PATTERNS = [
-  /hit your usage limit/i,
-  /usage limit/i,
-  /rate[\s_-]*limit/i,
-  /too many requests/i,
-  /\b429\b/,
-  /insufficient_quota|quota exceeded|purchase more credits|out of credits/i,
-];
+const HARD_QUOTA = /you['’]ve hit your usage limit|usage cap reached|insufficient_quota|try again at\s+\S|purchase more credits|out of credits/i;
+const RATE_LIMIT = /rate[\s_-]*limit|too many requests|\b429\b/i;
+const ROUTING_FAILURE = /routing[\s\w-]*fail(?:ed|ure)|route\s+(?:failed|unavailable)|no available (?:routes?|providers?|accounts?)|failed to route/i;
 
 const UPSTREAM_TRANSIENT_PATTERNS = [
   /stream disconnected before completion/i,
   /\b50[0234]\b|bad gateway|service unavailable|gateway timeout|timed? out|request timeout/i,
-  /routing fail(?:ed|ure)|route (?:failed|unavailable)|no available (?:routes?|providers?|accounts?)|failed to route/i,
+  /couldn['’]t compact the conversation|error running remote compact task.*(?:\beof\b|transient|temporar|retry)/is,
   /ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|unexpected eof/i,
 ];
 
@@ -69,22 +65,33 @@ function computeRetryDelayMs(retryIndex) {
   return 1000 + Math.floor(Math.random() * Math.max(1, capMs - 1000));
 }
 
-function classifyTransientFailure(errors, stderrTail, { usedAutoResume = false, terminalError } = {}) {
-  // Do not match historical reconnect warnings against a later permanent failure.
-  const last = errors?.at(-1) || "";
-  const stderr = stderrTail?.trim().split(/\r?\n/).at(-1);
-  const reason = String(terminalError || (/reconnecting/i.test(last) && stderr) || last || stderr || "").trim();
-  let kind = null;
-  if (RESUME_INVALID_PATTERNS.some((re) => re.test(reason))) {
-    if (usedAutoResume) kind = "resume_fallback";
-  } else if (/invalid (?:cli|argument|parameter|request)|unknown (?:flag|option)|permission denied|unauthorized/i.test(reason)) {
-    kind = null;
-  } else if (QUOTA_ERROR_PATTERNS.some((re) => re.test(reason))) {
-    kind = "quota";
-  } else if (UPSTREAM_TRANSIENT_PATTERNS.some((re) => re.test(reason))) {
-    kind = "upstream_transient";
+function cleanError(text) {
+  return String(text || "").split(/\r?\n/).filter(line => !/Under-development features enabled:/i.test(line)).join("\n").trim();
+}
+
+function attemptError(result) {
+  // Ignore historical reconnect warnings when a later permanent failure is available.
+  const last = result.errors.at(-1);
+  const stderr = cleanError(result.stderrTail).split(/\r?\n/).at(-1);
+  return result.deliveryError || result.spawnErr?.message || result.terminalError ||
+    (/reconnecting/i.test(last) && stderr) || last || stderr ||
+    (result.exitCode === 0 ? "Codex did not deliver a valid final answer." : `Codex exited with code ${result.exitCode}`);
+}
+
+export function classifyRetryableFailure(message, { usedAutoResume = false } = {}) {
+  const text = cleanError(message);
+  if (HARD_QUOTA.test(text)) return { retryable: false, reason: "hard_quota" };
+  if (RESUME_INVALID_PATTERNS.some(re => re.test(text))) {
+    return { retryable: usedAutoResume, reason: usedAutoResume ? "resume_fallback" : null };
   }
-  return { retryable: Boolean(kind), kind, reason: reason.slice(0, 240) };
+  if (/invalid (?:cli|argument|parameter|request)|unknown (?:flag|option)|permission denied|unauthorized/i.test(text)) {
+    return { retryable: false, reason: null };
+  }
+  if (RATE_LIMIT.test(text)) return { retryable: true, reason: "rate_limit" };
+  if (ROUTING_FAILURE.test(text)) return { retryable: true, reason: "routing_unavailable" };
+  if (UPSTREAM_TRANSIENT_PATTERNS.some(re => re.test(text))) return { retryable: true, reason: "upstream_transient" };
+  if (/usage limit|quota exceeded/i.test(text)) return { retryable: true, reason: "quota" };
+  return { retryable: false, reason: null };
 }
 
 function buildCodexArgs(spec) {
@@ -188,7 +195,7 @@ function consumeEvent(line, result, progress, update) {
     if (ev.type === "turn.failed") {
       result.terminalFailed = true;
       error = ev.error?.message || (typeof ev.error === "string" ? ev.error : ev.message);
-      result.terminalError = error;
+      result.terminalError = cleanError(error);
     } else {
       result.completed = true;
       progress.lastProgressAt = progress.lastEventAt;
@@ -218,8 +225,10 @@ function consumeEvent(line, result, progress, update) {
       }
     }
   }
-  if (typeof error === "string" && error.trim() && !error.includes("is ignoring") && error !== result.errors.at(-1)) {
-    result.errors.push(error.trim());
+  if (typeof error !== "string") return;
+  error = cleanError(error);
+  if (error && !error.includes("is ignoring") && error !== result.errors.at(-1)) {
+    result.errors.push(error);
     if (result.errors.length > 16) result.errors.shift();
   }
 }
@@ -348,22 +357,32 @@ async function executeTurn(spec, runtime) {
   let prompt = original;
   let hadProgress = false;
   for (let attempt = 0; ; attempt++) {
+    if (runtime.checkCancel()) return runtime.lastResult;
+    const startedAt = nowIso();
     const res = await runAttempt(attemptSpec, prompt, attempt, runtime);
+    runtime.lastResult = res;
+    const error = res.ok ? null : attemptError(res);
+    const classification = classifyRetryableFailure(error, {
+      usedAutoResume: spec.action === "exec" && attemptSpec.action === "resume",
+    });
+    res.errorKind = classification.reason;
+    runtime.attempts.push({
+      attempt: attempt + 1, startedAt, finishedAt: nowIso(), exitCode: res.exitCode,
+      strategy: attemptSpec.action === "exec" ? "fresh_exec" : attemptSpec.action,
+      errorKind: res.errorKind, error: error && summarize(error, 4096),
+    });
     stats.usage = addUsage(stats.usage, res.usage);
     stats.usageComplete &&= Boolean(res.usage && Object.values(res.usage).some(Number.isFinite));
     stats.retryCount = attempt;
     stats.threadId = res.threadId || stats.threadId;
     hadProgress ||= res.progressItems > 0;
+    if (runtime.checkCancel()) return res;
     update({ ...stats, ...progress, codexPid: null, heartbeatAt: nowIso() });
-    if (res.ok || res.deliveryError || res.spawnErr || res.signal || signal.aborted || attempt >= stats.retryMax) return res;
-    const classification = classifyTransientFailure(res.errors, res.stderrTail, {
-      terminalError: res.terminalError, usedAutoResume: spec.action === "exec" && attemptSpec.action === "resume",
-    });
-    if (!classification.retryable) return res;
+    if (res.ok || res.deliveryError || res.spawnErr || res.signal || !classification.retryable || attempt >= stats.retryMax) return res;
     // Only this attempt's progress justifies an automatic resume. Preserve
     // explicit follow-up context even when an automatic resume would fall back.
     const resume = spec.action === "resume" || (spec.action === "exec" && res.threadId && res.progressItems > 0 &&
-      classification.kind !== "resume_fallback");
+      classification.reason !== "resume_fallback");
     const strategy = spec.action === "review" ? "review" : resume ? "resume" : "fresh_exec";
     attemptSpec = resume ? { ...spec, action: "resume", threadId: stats.threadId } : spec;
     prompt = resume && hadProgress ? RESUME_CONTINUATION_PROMPT : original;
@@ -373,7 +392,7 @@ async function executeTurn(spec, runtime) {
     const delayMs = computeRetryDelayMs(attempt + 1);
     const nextRetryAt = new Date(Date.now() + delayMs).toISOString();
     const record = {
-      attempt: attempt + 1, maxRetries: stats.retryMax, kind: classification.kind, reason: classification.reason,
+      attempt: attempt + 1, maxRetries: stats.retryMax, kind: classification.reason, reason: summarize(error, 240),
       strategy, delayMs, timestamp: nowIso(), nextRetryAt, progressItems: res.progressItems, attemptModel: spec.model || null,
     };
     stats.retryHistory.push(record);
@@ -405,20 +424,37 @@ function captureWorkspace(spec, workspace, dir) {
   }
 }
 
-function commitTurn(spec, runtime, { result, verify, git, failure }) {
+function readCancelMode(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8").trim();
+  } catch (err) {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  }
+  if (text === "pause") return "pause";
+  try {
+    if (JSON.parse(text)?.mode === "pause") return "pause";
+  } catch { /* Legacy flags may contain arbitrary text. */ }
+  return "kill";
+}
+
+function commitTurn(spec, runtime, { result = runtime.lastResult, verify, git, failure }) {
   const { dataDir, swarmId, name, turn, reservationId, dispatchId } = spec;
   const { stats, progress, terminatingSignal, dir } = runtime;
   return mutateWorkerMeta(dataDir, swarmId, name, spec, (current) => {
     // The lock checks turn and reservation. Only the runner that claimed this
     // turn may finish it, including after cancellation has frozen progress.
     if (current.runnerPid !== process.pid || !["starting", "running", "cancelling"].includes(current.status)) return null;
-    const cancelled = current.status === "cancelling" || current.cancelRequested || Boolean(terminatingSignal);
+    const flagMode = runtime.cancelMode || readCancelMode(runtime.cancelFile);
+    const cancelled = Boolean(flagMode || current.status === "cancelling" || current.cancelRequested || terminatingSignal);
+    const mode = flagMode || current.cancelMode;
+    const stopOutcome = mode === "pause" ? "paused" : "killed";
     const exitCode = result?.exitCode ?? -1;
     const exitSignal = terminatingSignal || result?.signal || null;
     let ok = Boolean(result?.ok && !failure && !cancelled);
-    let error = cancelled ? "Worker cancelled." : failure?.message || result?.deliveryError || result?.spawnErr?.message ||
-      result?.terminalError || result?.errors?.at(-1) || result?.stderrTail?.trim() ||
-      (exitCode === 0 ? "Codex did not deliver a valid final answer." : `Codex exited with code ${exitCode}`);
+    let error = cancelled ? (mode === "pause" ? "Worker paused." : "Worker cancelled.") :
+      failure?.message || (result && attemptError(result)) || "Worker failed.";
     let summary = summarize(ok ? result.finalMessage : error);
     const resultPath = path.join(dir, `turn-${turn}.result.json`);
     const existingReceipt = readJsonSafe(resultPath);
@@ -426,8 +462,7 @@ function commitTurn(spec, runtime, { result, verify, git, failure }) {
       existingReceipt &&
       existingReceipt.turn === turn &&
       (existingReceipt.reservationId || null) === (reservationId || null) &&
-      (existingReceipt.dispatchId || null) === (dispatchId || null) &&
-      (!cancelled || existingReceipt.outcome === "killed")
+      (existingReceipt.dispatchId || null) === (dispatchId || null)
         ? existingReceipt
         : null;
 
@@ -460,19 +495,25 @@ function commitTurn(spec, runtime, { result, verify, git, failure }) {
       const verifyStatus = verify?.status || (current.verifyStatus === "running" ? (cancelled ? "cancelled" : "spawn_error") : null);
       const verifyExitCode = verify?.exitCode ?? null;
       receipt = {
-        schemaVersion: 1, turn, dispatchId: dispatchId || null, reservationId: reservationId || null,
-        outcome: cancelled ? "killed" : ok ? "succeeded" : "failed", reportArtifactId: handoff?.artifactId || null,
+        schemaVersion: 2, turn, dispatchId: dispatchId || null, reservationId: reservationId || null,
+        outcome: cancelled ? stopOutcome : ok ? "succeeded" : "failed", reportArtifactId: handoff?.artifactId || null,
         reportSha256: handoff?.sha256 || null, verifyStatus, verifyExitCode, finishedAt,
+        startedAt: current.startedAt || runtime.startedAt, exitCode, exitSignal,
+        threadId: stats.threadId || current.threadId || null, retryCount: current.retryCount ?? stats.retryCount,
+        errorKind: cancelled || ok ? null : result?.errorKind ?? null, attempts: runtime.attempts,
+        usage: stats.usage, usageComplete: Boolean(stats.usage && stats.usageComplete !== false),
       };
       writeJsonAtomic(resultPath, receipt);
     }
-    const finalCancelled = receipt.outcome === "killed";
     const finalOk = receipt.outcome === "succeeded";
     return {
-      ...stats, ...progress, heartbeatAt: receipt.finishedAt, finishedAt: receipt.finishedAt,
+      ...stats, ...progress, usageComplete: receipt.usageComplete, heartbeatAt: receipt.finishedAt, finishedAt: receipt.finishedAt,
       threadId: stats.threadId || current.threadId || null,
       retryCount: current.retryCount ?? stats.retryCount,
-      status: finalCancelled ? "killed" : finalOk ? "waiting" : "failed", retrying: false, nextRetryAt: null,
+      // The child has closed and the receipt is durable. Release the checkout
+      // in this transaction so the subsequent pipeline wake sees a free slot.
+      runnerPid: null,
+      status: finalOk ? "waiting" : receipt.outcome, retrying: false, nextRetryAt: null,
       exitCode, exitSignal, verifyStatus: receipt.verifyStatus, verifyExitCode: receipt.verifyExitCode,
       lastSummary: summary, error: finalOk ? null : summarize(error, 4096),
       reportArtifactId: receipt.reportArtifactId, reportSha256: receipt.reportSha256,
@@ -522,10 +563,12 @@ async function main() {
   const controller = new AbortController();
   const runtime = {
     dir: workerDir(dataDir, swarmId, name), signal: controller.signal, progress: {},
+    attempts: [], startedAt: nowIso(), cancelMode: null,
     child: null, terminatingSignal: null, needsNewline: false,
     stats: { retryCount: 0, retryMax: getMaxTransientRetries(), retryHistory: [],
       usage: null, usageComplete: true, threadId: spec.threadId || null },
   };
+  runtime.cancelFile = spec.cancelFile || spec.cancelFlag || path.join(runtime.dir, `turn-${turn}.cancel`);
   const stop = (signal) => {
     runtime.terminatingSignal ||= signal;
     controller.abort();
@@ -533,6 +576,11 @@ async function main() {
   };
   process.on("SIGTERM", () => stop("SIGTERM"));
   process.on("SIGINT", () => stop("SIGINT"));
+  runtime.checkCancel = () => {
+    if (!runtime.cancelMode && fs.existsSync(runtime.cancelFile)) runtime.cancelMode = readCancelMode(runtime.cancelFile);
+    if (runtime.cancelMode && !controller.signal.aborted) stop("SIGTERM");
+    return controller.signal.aborted;
+  };
   runtime.update = (patch) => {
     const change = mutateWorkerMeta(dataDir, swarmId, name, spec, (current) => {
       if (!ownsTurn(current) || current.cancelRequested || controller.signal.aborted) return null;
@@ -556,14 +604,18 @@ async function main() {
     }
   }, 5000);
   heartbeat.unref();
+  const cancelPoll = setInterval(() => {
+    try { runtime.checkCancel(); } catch (err) { logDiagnostic(spec, err); }
+  }, 250);
+  cancelPoll.unref();
   let result, verify, git, failure;
   try {
     const timeoutSec = validateVerifyTimeout(spec.verifyTimeoutSec ?? 300);
     fs.writeFileSync(spec.eventsFile, "");
     fs.writeFileSync(spec.stderrFile, "");
     result = await executeTurn(spec, runtime);
-    if (result.spawnErr) logDiagnostic(spec, result.spawnErr);
-    if (result.ok && Array.isArray(spec.verifyCmd) && spec.verifyCmd.length > 0) {
+    if (result?.spawnErr) logDiagnostic(spec, result.spawnErr);
+    if (result?.ok && !controller.signal.aborted && Array.isArray(spec.verifyCmd) && spec.verifyCmd.length > 0) {
       if (workspace.provider !== "codex") {
         runtime.update({ verifyStatus: "running", heartbeatAt: nowIso() });
         verify = await runVerification({
@@ -582,13 +634,14 @@ async function main() {
     if (!controller.signal.aborted) logDiagnostic(spec, err);
   } finally {
     clearInterval(heartbeat);
+    clearInterval(cancelPoll);
   }
   try {
     const committed = await commitTurnWithRetry(spec, runtime, { result, verify, git, failure });
     if (!committed.applied) return;
     const meta = committed.current;
     process.exitCode = meta.status === "failed" ? 1 : 0;
-    if (meta.status !== "killed") {
+    if (!["killed", "paused"].includes(meta.status)) {
       try { postCompletion(spec, meta); } catch (err) { logDiagnostic(spec, err); }
     }
   } finally {
@@ -596,7 +649,7 @@ async function main() {
   }
 }
 
-main().catch((err) => {
+if (process.argv[1] === fileURLToPath(import.meta.url)) main().catch((err) => {
   const spec = readJsonSafe(process.argv[2]);
   if (spec?.stderrFile) logDiagnostic(spec, err);
   else process.stderr.write(`worker-runner fatal: ${err?.stack || err}\n`);

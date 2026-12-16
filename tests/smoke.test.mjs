@@ -195,11 +195,13 @@ const args = process.argv.slice(2);
 const outFile = args.includes("-o") ? args[args.indexOf("-o") + 1] : null;
 const prompt = fs.readFileSync(0, "utf8");
 const isResume = args[0] === "exec" && args[1] === "resume";
-const tag = prompt.includes("EARLY_QUOTA")
+const tag = prompt.includes("EARLY_RATE_LIMIT")
   ? "early"
-  : prompt.includes("MID_QUOTA") || (isResume && args.includes("01a27099-0000-0000-0000-000000000777"))
+  : prompt.includes("MID_TRANSIENT") || (isResume && args.includes("01a27099-0000-0000-0000-000000000777"))
     ? "mid"
-    : "nonretry";
+    : prompt.includes("HARD_QUOTA")
+      ? "hardquota"
+      : "nonretry";
 const tagFile = path.join(logDir, tag + ".jsonl");
 fs.appendFileSync(tagFile, JSON.stringify({ tag, isResume, args }) + "\\n", "utf8");
 const countForTag = fs.readFileSync(tagFile, "utf8").trim().split("\\n").filter(Boolean).length;
@@ -207,8 +209,8 @@ const countForTag = fs.readFileSync(tagFile, "utf8").trim().split("\\n").filter(
 if (tag === "early") {
   console.log(JSON.stringify({ type: "thread.started", thread_id: "01a27099-0000-0000-0000-000000000666" }));
   if (countForTag === 1) {
-    console.log(JSON.stringify({ type: "error", message: "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro)" }));
-    console.log(JSON.stringify({ type: "turn.failed", error: { message: "You’ve hit your usage limit." } }));
+    console.log(JSON.stringify({ type: "error", message: "HTTP 429 Too Many Requests: rate limit exceeded" }));
+    console.log(JSON.stringify({ type: "turn.failed", error: { message: "429 rate limit exceeded" } }));
     process.exit(1);
   }
   if (outFile) fs.writeFileSync(outFile, "EARLY_RETRY_RECOVERED\\n", "utf8");
@@ -222,7 +224,7 @@ if (tag === "mid") {
   if (countForTag === 1) {
     console.log(JSON.stringify({ type: "item.completed", item: { id: "c1", type: "command_execution", command: "echo hi", exit_code: 0, status: "completed" } }));
     console.log(JSON.stringify({ type: "error", message: "Reconnecting... 2/5 (stream disconnected before completion: ChatGPT: Post \\"https://chatgpt.com/backend-api/codex/responses\\": EOF (502: you can retry your request))" }));
-    console.log(JSON.stringify({ type: "turn.failed", error: { message: "You’ve hit your usage limit." } }));
+    console.log(JSON.stringify({ type: "turn.failed", error: { message: "unexpected status 502 Bad Gateway" } }));
     process.exit(1);
   }
   if (!isResume) process.exit(3);
@@ -230,6 +232,13 @@ if (tag === "mid") {
   console.log(JSON.stringify({ type: "item.completed", item: { id: "m2", type: "agent_message", phase: "final_answer", text: "MID_RESUME_RECOVERED" } }));
   console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 20, output_tokens: 6 } }));
   process.exit(0);
+}
+
+if (tag === "hardquota") {
+  console.log(JSON.stringify({ type: "thread.started", thread_id: "01a27099-0000-0000-0000-000000000888" }));
+  console.log(JSON.stringify({ type: "error", message: "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro)" }));
+  console.log(JSON.stringify({ type: "turn.failed", error: { message: "You’ve hit your usage limit." } }));
+  process.exit(1);
 }
 
 console.log(JSON.stringify({ type: "error", message: "Invalid CLI argument: unknown flag" }));
@@ -241,13 +250,14 @@ process.exit(2);
   process.env.CODEX_BIN = retryCodex;
   process.env.CODEX_SWARM_RETRY_BASE_MS = "50";
 
-  spawnSingleWorker(dir, { swarmId: swA.swarmId, name: "retry-early", brief: "EARLY_QUOTA" });
-  spawnSingleWorker(dir, { swarmId: swA.swarmId, name: "retry-mid", brief: "MID_QUOTA" });
+  spawnSingleWorker(dir, { swarmId: swA.swarmId, name: "retry-early", brief: "EARLY_RATE_LIMIT" });
+  spawnSingleWorker(dir, { swarmId: swA.swarmId, name: "retry-mid", brief: "MID_TRANSIENT" });
+  spawnSingleWorker(dir, { swarmId: swA.swarmId, name: "hard-quota", brief: "HARD_QUOTA" });
   spawnSingleWorker(dir, { swarmId: swA.swarmId, name: "no-retry", brief: "NON_RETRYABLE" });
 
   const waited = await waitForWorkers(dir, {
     swarmId: swA.swarmId,
-    names: ["retry-early", "retry-mid", "no-retry"],
+    names: ["retry-early", "retry-mid", "hard-quota", "no-retry"],
     timeoutSec: 15,
   });
   assert.equal(waited.timedOut, false);
@@ -263,7 +273,10 @@ process.exit(2);
   assert.equal(wMap["retry-mid"].error, null);
   assert.ok(wMap["retry-mid"].lastSummary.includes("MID_RESUME_RECOVERED"));
   const parsedMid = parseWorkerEvents(wMap["retry-mid"].eventsFile);
-  assert.ok(parsedMid.timeline.some((e) => e.label.includes("Auto-retry 1/3 (quota)")));
+  assert.ok(parsedMid.timeline.some((e) => e.label.includes("Auto-retry 1/3 (upstream_transient)")));
+
+  assert.equal(wMap["hard-quota"].status, "failed");
+  assert.equal(wMap["hard-quota"].retryCount, 0);
 
   assert.equal(wMap["no-retry"].status, "failed");
   assert.equal(wMap["no-retry"].retryCount, 0);
@@ -277,13 +290,15 @@ process.exit(2);
       .map((l) => JSON.parse(l));
   const earlyCalls = readCalls("early");
   const midCalls = readCalls("mid");
+  const hardQuotaCalls = readCalls("hardquota");
   const nonRetryCalls = readCalls("nonretry");
   assert.equal(earlyCalls.length, 2);
-  assert.equal(earlyCalls[1].isResume, false, "early quota failure before progress should retry via fresh exec");
+  assert.equal(earlyCalls[1].isResume, false, "early transient rate-limit failure before progress should retry via fresh exec");
   assert.equal(midCalls.length, 2);
-  assert.equal(midCalls[1].isResume, true, "mid-turn quota failure after progress should retry via exec resume");
+  assert.equal(midCalls[1].isResume, true, "mid-turn transient 502 failure after progress should retry via exec resume");
+  assert.equal(hardQuotaCalls.length, 1, "hard usage-limit failure must fail fast without short retries");
   assert.equal(nonRetryCalls.length, 1, "non-retryable failure must not retry");
-  console.log("PASS 9: automatic quota/502 retry (fresh_exec + mid-turn resume + fail-fast)");
+  console.log("PASS 9: automatic 429/502 retry + hard-quota fail-fast (fresh_exec + mid-turn resume + fail-fast)");
 
   // 10. Routing group model catalog discovery & alias normalization (auto/gpt-6.3-astra)
   const fakeCodexHome = path.join(tmpRoot, "codex-home");

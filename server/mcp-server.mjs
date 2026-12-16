@@ -13,6 +13,8 @@ import {
   cancelPipeline,
   createPipeline,
   getPipeline,
+  isWriteSandbox,
+  writerTarget,
   expandFanOutReduce,
   retryPipelineNodes,
   tickAllSwarmPipelines,
@@ -22,6 +24,7 @@ import {
 import {
   appendBoardPost,
   createSwarm,
+  getActiveSwarmId,
   getDashboardState,
   getDataDir,
   getMaxConcurrent,
@@ -144,6 +147,7 @@ const QUALITY_FIELDS = {
 };
 const WORKER_FIELDS = {
   ...QUALITY_FIELDS,
+  allowSharedCheckout: { type: "boolean", default: false, description: "Allow concurrent writers in the same checkout without automatic isolation or serialization." },
   role: { type: "string", description: "Short role label (e.g. 'Code Reviewer', 'Backend Author')." },
   brief: { type: "string", description: "Clear assignment: what the worker owns, constraints, and what done looks like." },
   cwd: { type: "string", description: "Working directory override (absolute path)." },
@@ -183,7 +187,7 @@ const WORKER_FIELDS = {
   },
   reasoningEffort: {
     ...EFFORT,
-    description: "Optional Codex reasoning effort override.",
+    description: "Optional Codex reasoning effort override (default medium).",
   },
   profile: { type: "string", description: "Optional Codex config profile (-p)." },
   addDirs: {
@@ -203,16 +207,20 @@ const WORKER_FIELDS = {
   },
   skipGitRepoCheck: { type: "boolean", description: "Allow running outside a Git repo (auto-detected if omitted)." },
 };
-const NODE_FIELDS = {
-  ...WORKER_FIELDS,
-  id: NODE_ID,
-  name: { type: "string", description: "Worker name, defaults to id." },
-  dependsOn: { type: "array", items: NODE_ID },
-  inheritReports: { type: "boolean", description: "Attach the accepted turn of each dependency (default true)." },
-  reviewOf: { ...NODE_ID, description: "Gate this author with one independent read-only critic. Adds the author dependency automatically." },
-  maxReviewRounds: { type: "integer", minimum: 1, description: "Total critic rounds including the initial review (tier default or 2)." },
+// Share validation rules without repeating the worker documentation three times.
+const PIPELINE_WORKER = {
+  type: "object",
+  properties: Object.fromEntries(Object.entries(WORKER_FIELDS).map(([key, { description, ...schema }]) =>
+    [key, key === "verifyCmd" ? WORKER_FIELDS.verifyCmd : schema])),
 };
-const NODE_SCHEMA = { type: "object", properties: NODE_FIELDS, required: ["id", "brief"] };
+const NODE_SCHEMA = {
+  type: "object", allOf: [{ $ref: "#/$defs/worker" }], required: ["id", "brief"],
+  properties: {
+    id: NODE_ID, name: { type: "string" }, sliceTarget: { type: "string" },
+    dependsOn: { type: "array", items: NODE_ID }, inheritReports: { type: "boolean" },
+    reviewOf: NODE_ID, maxReviewRounds: { type: "integer", minimum: 1 },
+  },
+};
 
 const TOOLS = [
   {
@@ -314,6 +322,8 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        contextId: { type: "string" },
+        compact: { type: "boolean" },
         swarmId: { type: "string", description: "Swarm ID (defaults to active swarm)." },
         listAll: { type: "boolean", description: "If true, list recent Codex swarms instead of one roster." },
       },
@@ -360,6 +370,9 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        contextId: { type: "string" },
+        metadataOnly: { type: "boolean" },
+        maxChars: { type: "integer", minimum: 1, description: "Total response character limit (default 12000)." },
         swarmId: { type: "string", description: "Swarm ID (defaults to active swarm)." },
         sinceSeq: { type: "integer", minimum: 0, description: "Only return posts with seq > sinceSeq." },
         limit: { type: "integer", minimum: 1, maximum: 200, description: "Max recent posts to return (default 30)." },
@@ -383,6 +396,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        contextId: { type: "string" },
         swarmId: { type: "string", description: "Swarm ID (defaults to active swarm)." },
         name: { type: "string", description: "Worker roster name." },
         stream: {
@@ -405,6 +419,8 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        contextId: { type: "string" },
+        pause: { type: "boolean" },
         swarmId: { type: "string", description: "Swarm ID (defaults to active swarm)." },
         name: { type: "string", description: "Worker name to kill." },
         all: { type: "boolean", description: "Kill all workers in the swarm." },
@@ -444,37 +460,25 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        swarmId: { type: "string", description: "Swarm ID (defaults to active swarm; auto-creates on 'create' if omitted)." },
-        action: {
-          type: "string",
-          enum: ["create", "status", "cancel", "retry"],
-          description: "Pipeline operation.",
-        },
-        pipelineId: { type: "string", description: "Pipeline ID (for status/cancel/retry)." },
-        name: { type: "string", description: "Short pipeline name (for create)." },
-        title: { type: "string", description: "Optional swarm title if auto-creating." },
-        goal: { type: "string", description: "Optional swarm goal if auto-creating." },
-        cwd: { type: "string", description: "Optional swarm cwd if auto-creating." },
-        contextId: { type: "string" },
+        swarmId: { type: "string" }, contextId: { type: "string" },
+        action: { type: "string", enum: ["create", "status", "cancel", "retry"] },
+        pipelineId: { type: "string", description: "Required for status, cancel and retry." },
+        name: { type: "string" }, title: { type: "string" }, goal: { type: "string" }, cwd: { type: "string" },
         maxParallel: PARALLELISM,
-        nodes: { type: "array", minItems: 1, maxItems: 48, items: NODE_SCHEMA, description: "Explicit DAG, mutually exclusive with fanOut and reduce." },
+        nodes: { type: "array", minItems: 1, maxItems: 48, items: { $ref: "#/$defs/node" } },
         fanOut: {
-          type: "object", required: ["prefix", "brief"],
-          description: "Independent candidates named prefix-1 through prefix-N. Supply exactly one of n or tasks. Maximum 48 nodes including reduce.",
+          type: "object", allOf: [{ $ref: "#/$defs/worker" }], required: ["prefix", "brief"],
+          description: "Supply exactly one of n or tasks. Maximum 48 nodes including reduce.",
           properties: {
-            ...WORKER_FIELDS,
             prefix: { type: "string", minLength: 1 },
             n: { type: "integer", minimum: 1, maximum: 48 },
             tasks: { type: "array", minItems: 1, maxItems: 48, items: { type: "string", minLength: 1 } },
           },
         },
-        reduce: { ...NODE_SCHEMA, description: "Optional judge automatically receives all accepted fanOut reports." },
-        nodeIds: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional subset of failed/blocked node IDs to retry.",
-        },
+        reduce: { $ref: "#/$defs/node" },
+        nodeIds: { type: "array", items: NODE_ID },
       },
+      $defs: { worker: PIPELINE_WORKER, node: NODE_SCHEMA },
       required: ["action"],
     },
   },
@@ -486,6 +490,8 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        contextId: { type: "string" },
+        swarmLimit: { type: "integer", minimum: 1 },
         swarmId: { type: "string", description: "Optional swarm ID to focus (defaults to active/latest swarm)." },
       },
     },
@@ -516,6 +522,8 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        contextId: { type: "string" },
+        swarmLimit: { type: "integer", minimum: 1 },
         swarmId: { type: "string" },
       },
     },
@@ -541,12 +549,12 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        swarmId: { type: "string" },
+        swarmId: { type: "string", minLength: 1 },
         name: { type: "string" },
         message: { type: "string" },
         model: { type: "string" },
       },
-      required: ["name", "message"],
+      required: ["swarmId", "name", "message"],
     },
     _meta: { ui: { visibility: ["app"] } },
   },
@@ -556,10 +564,12 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        swarmId: { type: "string" },
+        pause: { type: "boolean" },
+        swarmId: { type: "string", minLength: 1 },
         name: { type: "string" },
         all: { type: "boolean" },
       },
+      required: ["swarmId"],
     },
     _meta: { ui: { visibility: ["app"] } },
   },
@@ -569,12 +579,12 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        swarmId: { type: "string" },
+        swarmId: { type: "string", minLength: 1 },
         to: { type: "string" },
         kind: { type: "string" },
         body: { type: "string" },
       },
-      required: ["body"],
+      required: ["swarmId", "body"],
     },
     _meta: { ui: { visibility: ["app"] } },
   },
@@ -643,20 +653,39 @@ async function waitForPipeline(
   }
 }
 
+function scopedSwarm(dataDir, args) {
+  return resolveSwarm(dataDir, args.swarmId, null, { contextId: args.contextId });
+}
+
+function dashboardState(dataDir, args) {
+  const opts = { swarmLimit: args.swarmLimit };
+  if (args.swarmId !== undefined) opts.swarmId = args.swarmId;
+  if (args.contextId !== undefined) opts.contextId = args.contextId;
+  return getDashboardState(dataDir, opts);
+}
+
+function dashboardSelectionMessage(state) {
+  if (state.selectionError === "SWARM_NOT_FOUND") return `Swarm ${state.requestedSwarmId} not found.`;
+  if (state.selectionSource === "context_unbound") return `No swarm bound to context ${state.contextId}.`;
+  return null;
+}
+
 function stopWorkers(dataDir, args) {
+  const swarm = scopedSwarm(dataDir, args);
   let res;
   try {
-    res = killWorkers(dataDir, args);
+    res = killWorkers(dataDir, { ...args, swarmId: swarm.swarmId, pause: Boolean(args.pause) });
   } catch (err) {
     // A single unverified target is reported by the core as a refusal,
     // whereas a bulk request returns it in skippedUnverified.
     if (args.all || !args.name || !err.message?.startsWith("Refused to signal unverified PID")) throw err;
-    res = { swarm: resolveSwarm(dataDir, args.swarmId), skippedUnverified: [args.name] };
+    res = { swarm, skippedUnverified: [args.name] };
   }
-  const { killed = [], cancelling = [], skippedUnverified = [] } = res;
-  if (killed.length) tickAllSwarmPipelines(dataDir, { preferredSwarmId: res.swarm.swarmId });
+  const { killed = [], paused = [], cancelling = [], skippedUnverified = [] } = res;
+  if (killed.length || paused.length) tickAllSwarmPipelines(dataDir, { preferredSwarmId: res.swarm.swarmId });
   const details = [
     killed.length && `killed=${killed.join(", ")}`,
+    paused.length && `paused=${paused.join(", ")}`,
     cancelling.length && `cancelling=${cancelling.join(", ")}`,
     skippedUnverified.length && `skippedUnverified=${skippedUnverified.join(", ")}`,
   ].filter(Boolean);
@@ -702,14 +731,37 @@ async function queueSpawn(dataDir, args) {
 }
 
 async function executeTool(dataDir, name, args = {}) {
+  if (["app_send_worker", "app_kill_worker", "app_post_board"].includes(name) &&
+      (typeof args.swarmId !== "string" || !args.swarmId.trim())) {
+    throw new Error(`swarmId is required for ${name}.`);
+  }
   switch (name) {
     case "swarm_create": {
       const meta = createSwarm(dataDir, args);
       return `Created Codex swarm "${meta.title}"\nswarmId: ${meta.swarmId}\ncwd: ${meta.cwd}${meta.goal ? `\ngoal: ${meta.goal}` : ""}`;
     }
     case "swarm_spawn": {
+      if (args.allowSharedCheckout !== undefined && typeof args.allowSharedCheckout !== "boolean") {
+        throw new Error("allowSharedCheckout must be boolean.");
+      }
+      const protect = isWriteSandbox(args.sandbox) && !args.allowSharedCheckout;
+      if (protect && (args.tasks?.length >= 2 || args.n >= 2)) {
+        const swarmId = args.swarmId || getActiveSwarmId(dataDir, args.contextId);
+        const cwd = args.cwd || (swarmId ? resolveSwarm(dataDir, swarmId).cwd : process.cwd());
+        args = { ...args, swarmId, cwd };
+        if (!writerTarget(cwd).repo) return queueSpawn(dataDir, { ...args, maxParallel: 1, worktree: false });
+        // Queued batches are isolated by the pipeline planner.
+        if (!args.queueIfBusy) args = { ...args, worktree: true, worktreeStrategy: "managed", autoWorktree: !args.worktree };
+      }
       if (args.queueIfBusy === true) return queueSpawn(dataDir, args);
-      const { swarm, workers } = spawnWorkers(dataDir, args);
+      let result;
+      try {
+        result = spawnWorkers(dataDir, args);
+      } catch (err) {
+        if (!protect || err.code !== "NON_GIT_WRITER_BUSY") throw err;
+        return queueSpawn(dataDir, { ...args, maxParallel: 1, worktree: false });
+      }
+      const { swarm, workers } = result;
       if (args.wait) {
         const waited = await waitForWorkers(dataDir, {
           swarmId: swarm.swarmId,
@@ -750,18 +802,19 @@ async function executeTool(dataDir, name, args = {}) {
           quotaTier, maxConcurrent: getMaxConcurrent(dataDir, quotaTier),
           globalRunningCount: listGlobalRunningWorkers(dataDir).length,
         });
-        const all = listSwarms(dataDir);
+        const all = listSwarms(dataDir, Infinity);
         if (all.length === 0) return `${header}\nNo Codex swarms found.`;
         return [
           header,
-          ...all.map(
+          ...(all.length > 25 ? [`showing 25 of ${all.length}`] : []),
+          ...all.slice(0, 25).map(
             (s) =>
               `- ${s.swarmId} "${s.title}" cwd=${s.cwd} workers=${s.workerCount} (running=${s.runningCount}, waiting=${s.waitingCount}, failed=${s.failedCount})`
           ),
         ].join("\n");
       }
-      const swarm = resolveSwarm(dataDir, args.swarmId);
-      const state = getDashboardState(dataDir, { swarmId: swarm.swarmId });
+      const swarm = scopedSwarm(dataDir, args);
+      const state = dashboardState(dataDir, { ...args, swarmId: swarm.swarmId });
       const workers = state.currentSwarm.workers;
       const queued = (state.queue || []).filter(entry => entry.swarmId === swarm.swarmId);
       const board = readBoard(dataDir, swarm.swarmId, { limit: 0 });
@@ -770,10 +823,12 @@ async function executeTool(dataDir, name, args = {}) {
         `Swarm: ${swarm.title} (${swarm.swarmId})`,
         ...(swarm.quotaTier ? [`Swarm quota tier: ${swarm.quotaTier}`] : []),
         `CWD: ${swarm.cwd}`,
-        ...(swarm.goal ? [`Goal: ${swarm.goal}`] : []),
+        ...(!args.compact && swarm.goal ? [`Goal: ${swarm.goal}`] : []),
         `Board posts: ${board.length} | Workers: ${workers.length} | Queued: ${queued.length}`,
         "",
-        ...(workers.length > 0 ? workers.map(formatWorkerRow) : ["(no workers spawned yet)"]),
+        ...(workers.length > 0 ? workers.map(w => args.compact
+          ? `- @${w.name} [${w.status}] turn=${w.turnCount} ${formatDuration(w.startedAt, w.finishedAt)}`
+          : formatWorkerRow(w)) : ["(no workers spawned yet)"]),
         ...queued.map(q => `- @${q.workerName || q.name} [queued] pipelineId=${q.pipelineId} ${q.queueReason || q.reason || ""}`),
       ];
       return lines.join("\n");
@@ -826,7 +881,9 @@ async function executeTool(dataDir, name, args = {}) {
       return lines.join("\n");
     }
     case "swarm_board": {
-      const swarm = resolveSwarm(dataDir, args.swarmId);
+      const swarm = scopedSwarm(dataDir, args);
+      const limit = args.maxChars ?? 12000;
+      if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("maxChars must be a positive integer.");
       let posted = null;
       if (args.post && args.post.body) {
         posted = appendBoardPost(dataDir, swarm.swarmId, {
@@ -843,12 +900,18 @@ async function executeTool(dataDir, name, args = {}) {
       const lines = [
         `Board for ${swarm.title} (${swarm.swarmId}) — ${posts.length} post(s):`,
         ...(posted ? [`(Posted #${posted.seq} -> ${posted.to})`] : []),
-        ...posts.map((p) => `#${p.seq} [${p.ts}] ${p.from} -> ${p.to} (${p.kind}):\n  ${p.body.replace(/\n/g, "\n  ")}`),
+        ...posts.map(p => {
+          const header = `#${p.seq} [${p.ts}] ${p.from} -> ${p.to} (${p.kind})`;
+          return args.metadataOnly ? header : `${header}:\n  ${p.body.replace(/\n/g, "\n  ")}`;
+        }),
       ];
-      return lines.join("\n");
+      const text = lines.join("\n");
+      const marker = "… [truncated]";
+      return text.length <= limit ? text : text.slice(0, Math.max(0, limit - marker.length)) + marker.slice(0, limit);
     }
     case "swarm_read": {
-      const res = readWorkerOutput(dataDir, args);
+      const { swarmId } = scopedSwarm(dataDir, args);
+      const res = readWorkerOutput(dataDir, { ...args, swarmId });
       const pageLine =
         res.offsetBytes !== undefined
           ? `Page: offset=${res.offsetBytes}..${res.nextOffsetBytes} / ${res.totalBytes} bytes | eof=${res.eof} | sha256=${res.sha256 || "-"}`
@@ -919,48 +982,43 @@ async function executeTool(dataDir, name, args = {}) {
     }
     case "swarm_pipeline": {
       if (args.action === "create") {
+        if ((args.nodes === undefined) === (args.fanOut === undefined)) {
+          throw new Error("Pipeline create requires exactly one of nodes or fanOut.");
+        }
         const pipe = createPipeline(dataDir, args);
         return [
           `Created pipeline ${pipe.pipelineId} ("${pipe.name}") in swarm ${pipe.swarmId} [${pipe.status}]:`,
           ...pipe.nodes.map(formatNodeRow),
         ].join("\n");
       }
-      const swarm = resolveSwarm(dataDir, args.swarmId, null, { contextId: args.contextId });
+      if (!["status", "cancel", "retry"].includes(args.action)) throw new Error(`Unsupported swarm_pipeline action: ${args.action}`);
+      if (typeof args.pipelineId !== "string" || !args.pipelineId.trim()) {
+        throw new Error(`pipelineId is required for ${args.action}.`);
+      }
+      const swarm = scopedSwarm(dataDir, args);
       if (args.action === "status") {
-        if (args.pipelineId) {
-          const pipe = tickPipeline(dataDir, swarm.swarmId, args.pipelineId) || getPipeline(dataDir, swarm.swarmId, args.pipelineId);
-          return [
-            `Pipeline ${pipe.pipelineId} ("${pipe.name}") [${pipe.status}]:`,
-            ...pipe.nodes.map(formatNodeRow),
-          ].join("\n");
-        }
-        const pipes = tickSwarmPipelines(dataDir, swarm.swarmId);
-        if (pipes.length === 0) return `No pipelines in swarm ${swarm.swarmId}.`;
-        return pipes
-          .map(
-            (p) =>
-              `- ${p.pipelineId} "${p.name}" [${p.status}] nodes=${p.nodes.length} (${JSON.stringify(p.counts || {})})`
-          )
-          .join("\n");
+        const pipe = tickPipeline(dataDir, swarm.swarmId, args.pipelineId);
+        if (!pipe) throw new Error(`Pipeline "${args.pipelineId}" not found.`);
+        return [
+          `Pipeline ${pipe.pipelineId} ("${pipe.name}") [${pipe.status}]:`,
+          ...pipe.nodes.map(formatNodeRow),
+        ].join("\n");
       }
       if (args.action === "cancel") {
         const pipe = cancelPipeline(dataDir, { swarmId: swarm.swarmId, pipelineId: args.pipelineId });
         return `Cancelled pending nodes in pipeline ${pipe.pipelineId} [${pipe.status}].`;
       }
-      if (args.action === "retry") {
-        const pipe = retryPipelineNodes(dataDir, {
-          swarmId: swarm.swarmId,
-          pipelineId: args.pipelineId,
-          nodeIds: args.nodeIds,
-        });
-        return `Retried pipeline ${pipe.pipelineId} [${pipe.status}]:\n${pipe.nodes.map((n) => `- ${n.id} [${n.state}]`).join("\n")}`;
-      }
-      throw new Error(`Unsupported swarm_pipeline action: ${args.action}`);
+      const pipe = retryPipelineNodes(dataDir, {
+        swarmId: swarm.swarmId,
+        pipelineId: args.pipelineId,
+        nodeIds: args.nodeIds,
+      });
+      return `Retried pipeline ${pipe.pipelineId} [${pipe.status}]:\n${pipe.nodes.map((n) => `- ${n.id} [${n.state}]`).join("\n")}`;
     }
     case "swarm_kill":
       return stopWorkers(dataDir, args);
     case "swarm_dashboard": {
-      const state = getDashboardState(dataDir, { swarmId: args.swarmId });
+      const state = dashboardState(dataDir, args);
       const cur = state.currentSwarm;
       const summaryLines = [
         `Codex Swarm Dashboard — global running: ${state.globalRunningCount}/${state.maxConcurrent}`,
@@ -973,7 +1031,7 @@ async function executeTool(dataDir, name, args = {}) {
           summaryLines.push(formatWorkerRow(w));
         }
       } else {
-        summaryLines.push("No Codex swarms recorded yet.");
+        summaryLines.push(dashboardSelectionMessage(state) || "No Codex swarms recorded yet.");
       }
       return {
         text: summaryLines.join("\n"),
@@ -990,9 +1048,9 @@ async function executeTool(dataDir, name, args = {}) {
       };
     }
     case "app_get_state": {
-      const state = getDashboardState(dataDir, { swarmId: args.swarmId });
+      const state = dashboardState(dataDir, args);
       return {
-        text: `Codex Swarm state (${state.globalRunningCount}/${state.maxConcurrent} running)`,
+        text: dashboardSelectionMessage(state) || `Codex Swarm state (${state.globalRunningCount}/${state.maxConcurrent} running)`,
         structuredContent: state,
       };
     }
@@ -1024,6 +1082,7 @@ async function executeTool(dataDir, name, args = {}) {
         swarmId: args.swarmId,
         name: args.name,
         all: Boolean(args.all),
+        pause: Boolean(args.pause),
       });
     case "app_post_board": {
       const swarm = resolveSwarm(dataDir, args.swarmId);

@@ -13,17 +13,17 @@ Read `swarm_status({ listAll: true })` before dispatch. Use the active tier and 
 | --- | --- | ---: | --- | --- | --- | ---: | ---: | --- | --- |
 | Plus $20 | `plus` | 4 | 1–4 | `medium` | `standard` | 1 | 1 | No | No |
 | Pro $100 | `pro100` | 12 | 2–8 | `medium` | `standard` | 1 | 1 | No | Yes |
-| Pro $200 | `pro200` | 20 | 4–16 | `high` | `deep` | 2 | 2 | Yes | Yes |
-| Pro $500 | `pro500` | 24 | 6–20 | `high` | `deep` | 2 | 2 | Yes | Yes |
-| Unlimited | `unlimited` | 24 | All independent slices up to 24 | `high` | `deep` | 2 | 3 | Yes | Yes |
+| Pro $200 | `pro200` | 20 | 4–16 | `medium` | `deep` | 2 | 2 | Yes | Yes |
+| Pro $500 | `pro500` | 24 | 6–20 | `medium` | `deep` | 2 | 2 | Yes | Yes |
+| Unlimited | `unlimited` | 24 | All independent slices up to 24 | `medium` | `deep` | 2 | 3 | Yes | Yes |
 
 `recommendedFanOut`, `allowBestOfN` and `autoCritic` guide the coordinator. Add a `reviewOf` node explicitly to enforce review. `maxRevisions` counts fixes after failed verification. `maxReviewRounds` includes the initial review, so one round leaves no automatic re-review.
 
 - **Plus** — Prefer 1–2 authors and targeted verification, scaling up to 4 slots for clean independent checks. Explicitly gate material changes.
-- **Pro $100** — Split distinct investigations or modules across 2–8 workers (up to 12 slots). Use `high` selectively for difficult work and budget for one critic round. On both lower tiers, avoid oversized batches and repeated Best-of-N, including queued copies.
+- **Pro $100** — Split distinct investigations or modules across 2–8 workers (up to 12 slots). Budget for one critic round. On both lower tiers, avoid oversized batches and repeated Best-of-N, including queued copies.
 - **Pro $200** — Run 4–16 parallel readers and isolated authors (up to 20 slots). Compare a small set of alternatives when the decision warrants it.
-- **Pro $500** — Partition larger jobs across subsystems up to the full 24-slot cap (typically 6–20 per wave). Reserve `xhigh` for design, difficult diagnosis and judging, leaving headroom for critics.
-- **Unlimited** — Launch all ready, independent work up to 24 slots. Use `xhigh` and Best-of-N for difficult decisions. Queue excess work and reduce with an independent judge.
+- **Pro $500** — Partition larger jobs across subsystems up to the full 24-slot cap (typically 6–20 per wave). Leave headroom for critics.
+- **Unlimited** — Launch all ready, independent work up to 24 slots. Use Best-of-N for difficult decisions. Queue excess work and reduce with an independent judge.
 
 ### Select a profile
 
@@ -32,7 +32,7 @@ Read `swarm_status({ listAll: true })` before dispatch. Use the active tier and 
 3. **Environment** — Set `CODEX_SWARM_TIER=plus` in the MCP server environment. It overrides saved settings. Dashboard and CLI changes are saved for when you remove the variable and restart the server. Without either setting, the global tier is `unlimited`. `CODEX_SWARM_MAX_CONCURRENT` overrides the global slot count separately, up to 24.
 4. **Single swarm** — Pass `swarm_create({ quotaTier: "pro200", title: "Parser reliability", cwd: "<absolute-project-root>" })` to inherit the profile's effort and quality unless explicitly overridden. This leaves global capacity unchanged. Use `maxParallel` to limit a pipeline further.
 
-Match the new swarm's `quotaTier` to the active profile unless a different job budget is requested. The default pipeline width for an explicit swarm tier is the smaller of its slot count and the global limit. Omitting `quotaTier` preserves legacy worker defaults and uses the global tier for gate budgets, with one exception. With no swarm tier and global `unlimited`, verification allows one fix and review allows two rounds by default. Set explicit node limits to override the applicable defaults.
+Match the new swarm's `quotaTier` to the active profile unless a different job budget is requested. The default pipeline width for an explicit swarm tier is the smaller of its slot count and the global limit. Omitting `quotaTier` keeps the default effort at `medium` and uses the global tier for gate budgets, with one exception. With no swarm tier and global `unlimited`, verification allows one fix and review allows two rounds by default. Set explicit node limits to override the applicable defaults.
 
 ## Plan the first wave
 
@@ -47,7 +47,7 @@ Define the deliverable, acceptance checks, required evidence, dependencies and f
 | High-risk design | 3–5 independent architects | One judge compares all candidates, then a critic reviews the implementation |
 | Large batch | Queue independent shards | Validate coverage and reconcile duplicates |
 
-Use `swarm_create` once per job. Example MCP arguments below use placeholders. Replace `<absolute-project-root>` with the authorized absolute directory and `<id>` with the returned `swarmId`. Pass that ID explicitly on every subsequent call. Optionally set `contextId` per chat to isolate active swarm selection.
+Use `swarm_create` once per job. Example MCP arguments below use placeholders. Replace `<absolute-project-root>` with the authorized absolute directory and `<id>` with the returned `swarmId`. Pass the same `contextId` to `swarm_create`, `swarm_dashboard`, `swarm_status`, `swarm_board` and `swarm_read` to follow the active swarm in one conversation. Use explicit `swarmId` for targeted actions.
 
 ```json
 {
@@ -61,29 +61,29 @@ Use `swarm_create` once per job. Example MCP arguments below use placeholders. R
 
 ## Choose the worker contract
 
-Honor user choices. Replace `pro200` with the selected tier. The alias `group/astra6.3` resolves to `auto/gpt-6.3-astra`. Direct models such as `gpt-6.3-astra` and other configured groups are also supported. `model`, `reasoningEffort` and `qualityProfile` on a node or worker override swarm defaults. A follow-up prefers explicit settings, then the previous turn, then swarm defaults. The effort examples below assume a high budget.
+Honor user choices. Replace `pro200` with the selected tier. The alias `group/astra6.3` resolves to `auto/gpt-6.3-astra`. Direct models such as `gpt-6.3-astra` and other configured groups are also supported. `model`, `reasoningEffort` and `qualityProfile` on a node or worker override swarm defaults. A follow-up prefers explicit settings, then the previous turn, then swarm defaults. Every quota tier and preset defaults to `reasoningEffort: "medium"` for the best overall balance of capability and speed. Reserve explicit `high` or `xhigh` for difficult diagnosis, high-risk audits or complex architecture decisions.
 
-| `preset` | Typical effort | Require in the report |
+| `preset` | Default effort | Require in the report |
 | --- | --- | --- |
-| `default` | `high` | Outcome, checks, likely failure and remaining gaps |
-| `research` | `high` | Primary sources, contrary evidence and unresolved claims |
-| `architect` | `xhigh` | Alternatives under the same constraints, invariants, migration and rollback |
-| `implement` | `high` | Baseline, owned changes, regression checks and final diff |
-| `audit` | `high` or `xhigh` | Independent reproduction, location, impact, fix and retest for each blocker |
-| `judge` | `xhigh` | Common criteria, verified deciding claim, winning revision or rejection of all candidates |
+| `default` | `medium` | Outcome, checks, likely failure and remaining gaps |
+| `research` | `medium` | Primary sources, contrary evidence and unresolved claims |
+| `architect` | `medium` | Alternatives under the same constraints, invariants, migration and rollback |
+| `implement` | `medium` | Baseline, owned changes, regression checks and final diff |
+| `audit` | `medium` | Independent reproduction, location, impact, fix and retest for each blocker |
+| `judge` | `medium` | Common criteria, verified deciding claim, winning revision or rejection of all candidates |
 
-Use `medium` for mechanical tasks and `xhigh` for difficult diagnosis and high-risk audits. Choose `qualityProfile: "deep"` for substantive work or `"exhaustive"` for critical decisions. Without a configured value, the compatibility defaults are `preset: "default"` and `qualityProfile: "standard"`. `role` is a display label. `preset` guides the work, `profile` selects a CLI configuration and `sandbox` controls worker permissions.
+Choose `qualityProfile: "deep"` for substantive work or `"exhaustive"` for critical decisions. Without a configured value, the compatibility defaults are `preset: "default"` and `qualityProfile: "standard"`. `role` is a display label. `preset` guides the work, `profile` selects a CLI configuration and `sandbox` controls worker permissions.
 
 ## Dispatch and queue
 
-Use `swarm_spawn` with a shared brief and `tasks` for distinct slices. Use `n` instead for copies of one assignment. Give each group a unique lowercase name. For different roles, permissions or dependencies, use separate calls or explicit pipeline nodes.
+Use `swarm_spawn` with a shared brief and `tasks` for distinct slices. Use `n` instead for copies of one assignment. Prefer `isolatedContext: true` for independent slices to exclude peer reports from their prompts. Give each group a unique lowercase name. For different roles, permissions or dependencies, use separate calls or explicit pipeline nodes.
 
 ```json
 {
   "swarmId": "<id>", "name": "trace", "preset": "research", "sandbox": "read-only",
   "brief": "Trace the assigned path. Cite source locations and a regression case.",
   "tasks": ["Empty input", "Truncated records", "Valid legacy records"],
-  "queueIfBusy": true, "maxParallel": 3
+  "queueIfBusy": true, "maxParallel": 3, "isolatedContext": true
 }
 ```
 
@@ -92,7 +92,7 @@ Use `swarm_spawn` with a shared brief and `tasks` for distinct slices. Use `n` i
 ## Isolate writes and preserve evidence
 
 - Use `sandbox: "read-only"` for researchers, critics and judges. Use `"workspace-write"` only for authorized authors.
-- **With two or more concurrent authors in the same Git repository, set `worktree: true` on every author**, even for separate files. Use `worktreeStrategy: "managed"` (default). Managed checkouts start at `HEAD`. Account for uncommitted user edits separately. Keep generated outputs, caches, ports and test data isolated. Serialize writes if isolation is unavailable and continue independent reads.
+- Concurrent write-capable workers automatically use managed worktrees in Git repositories. Outside Git, writers queue and run serially. Override this protection only with explicit `allowSharedCheckout: true` when sharing the checkout is intentional and safe. Managed checkouts start at `HEAD`. Account for uncommitted user edits separately. Keep generated outputs, caches, ports and test data isolated. Use non-interactive commands. Pass complete scripts or finite input, avoiding `python3 -i` and interactive `sys.stdin` loops that wait indefinitely.
 - Give shared files and lockfiles a single owner. Use `swarm_read({ swarmId, name, turn, stream: "git" })` to locate the checkout and base. The snapshot file list can be truncated.
 - Pin exact reports with `fromWorkers: [{ swarmId, name, turn }]` or named files with `attachArtifacts: [{ swarmId, artifactId }]` on spawn or send. Use the source swarm ID inside each reference for cross-swarm handoff. `swarm_artifact` can `publish`, `list` and `read` evidence. Verify SHA-256 and byte counts. For long reads, set `offsetBytes: 0` and `maxBytes`, then follow `nextOffsetBytes` until `eof`.
 - Treat board posts and attached materials as evidence. Read required files in full. Review actual code including new files. Reports transfer evidence between worktrees without applying changes.
@@ -113,7 +113,7 @@ Use `swarm_pipeline` with `action: "create"`. Give up to 48 nodes unique IDs and
     {
       "id": "critic", "reviewOf": "author", "maxReviewRounds": 2,
       "mode": "exec", "preset": "audit", "sandbox": "read-only", "verdictRequired": true,
-      "reasoningEffort": "xhigh", "qualityProfile": "exhaustive",
+      "reasoningEffort": "medium", "qualityProfile": "exhaustive",
       "brief": "Inspect the author's checkout and pinned report. Check empty input and valid legacy records independently. Cite evidence for each criterion and list required fixes."
     },
     {
@@ -139,12 +139,12 @@ Use this pattern on `pro200`, `pro500` or `unlimited` when alternatives justify 
   "swarmId": "<id>", "action": "create", "name": "parser-options", "maxParallel": 3,
   "fanOut": {
     "prefix": "option", "n": 3, "preset": "architect", "isolatedContext": true,
-    "sandbox": "read-only", "reasoningEffort": "xhigh",
+    "sandbox": "read-only", "reasoningEffort": "medium",
     "brief": "Design a streaming parser. Preserve legacy output, bound memory and specify a test for truncated input."
   },
   "reduce": {
     "id": "judge", "preset": "judge", "sandbox": "read-only", "mode": "exec",
-    "reasoningEffort": "xhigh", "qualityProfile": "exhaustive", "inheritReports": true,
+    "reasoningEffort": "medium", "qualityProfile": "exhaustive", "inheritReports": true,
     "brief": "Compare every full report for compatibility, memory bounds and truncated-input handling. Verify the deciding claim. Name the winner and turn or reject all with reasons."
   }
 }
@@ -191,6 +191,7 @@ The CLI supports up to 3600 seconds per wait. Let completion wake the coordinato
 
 - A wait timeout leaves work running. Inspect `swarm_status` and `swarm_pipeline` with `action: "status"` and `pipelineId`. Check dependency states and capacity before redispatching.
 - Single-account quota/429, transient 502 and disconnect errors trigger automatic backoff with jitter (default three retries). Check `nextRetryAt`, the retry reason and `events`. Transport retries and quality revisions have separate budgets.
+- Use `swarm_kill({ swarmId, name, pause: true })` to pause a worker and preserve its `threadId`. Resume a `paused` worker with `swarm_send` when `canResume` permits it.
 - For a stall warning, compare `heartbeatAt` and `lastProgressAt` with active commands and `stderr`. A quiet command may still be working. Preserve evidence before stopping a confirmed stuck worker with `swarm_kill`. Avoid duplicate writers.
 - Use pipeline `cancel` to stop pending work or `retry` with `nodeIds` after resolving a failure. For manual follow-ups outside an active pipeline, reuse a `waiting` worker with `swarm_send({ swarmId, name, message })` and pin any new evidence.
 

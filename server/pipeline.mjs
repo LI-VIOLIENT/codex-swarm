@@ -1,10 +1,12 @@
 import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
   appendBoardPost,
   DEFAULT_MAX_CONCURRENT,
   getMaxConcurrent,
+  listGlobalRunningWorkers,
   readJsonSafe,
   reconcileWorker,
   resolveSwarm,
@@ -27,6 +29,62 @@ const ACTIVE_WORKER = new Set(["starting", "running", "cancelling"]);
 const ACTIVE = new Set(["pending", "ready", ...OCCUPIED, "awaiting_review"]);
 const UNSUCCESSFUL = new Set(["failed", "cancelled", "blocked"]);
 const MAX_NODES = 48;
+const SERIALIZED = "Serialized non-Git directory writer";
+
+export function isWriteSandbox(s) {
+  return s === "workspace-write" || s === "danger-full-access";
+}
+
+export function writerTarget(cwd, cache = new Map()) {
+  let dir = path.resolve(cwd);
+  try { dir = fs.realpathSync(dir); } catch { /* spawn validates missing directories */ }
+  if (cache.has(dir)) return cache.get(dir);
+  let repo = null;
+  try {
+    // Linked worktrees share a common Git directory. An unborn HEAD cannot
+    // serve as the base for a managed worktree.
+    const [, common] = execFileSync("git", ["rev-parse", "--show-toplevel", "--git-common-dir", "--verify", "HEAD^{commit}"],
+      { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 4000 }).split(/\r?\n/);
+    repo = fs.realpathSync(path.resolve(dir, common));
+  } catch { /* serialize by canonical directory */ }
+  const target = { dir, repo };
+  cache.set(dir, target);
+  return target;
+}
+
+function planWriters(ctx) {
+  const ready = ctx.pipeline.nodes.filter(n => n.state === "ready" && isWriteSandbox(n.sandbox));
+  if (!ready.some(n => !n.allowSharedCheckout)) return;
+  const cache = new Map();
+  const cwd = resolveSwarm(ctx.dataDir, ctx.swarmId).cwd;
+  const active = new Set();
+  const targets = new Map();
+  const repoCounts = new Map();
+  function countWriter(target) {
+    if (target.repo) repoCounts.set(target.repo, (repoCounts.get(target.repo) || 0) + 1);
+  }
+  for (const { swarmId, name } of listGlobalRunningWorkers(ctx.dataDir)) {
+    const w = readJsonSafe(path.join(workerDir(ctx.dataDir, swarmId, name), "meta.json"));
+    if (!isWriteSandbox(w?.sandbox)) continue;
+    const requested = w.requestedCwd || w.workspace?.requestedCwd || w.cwd;
+    if (!requested) continue;
+    const target = writerTarget(requested, cache);
+    active.add(target.dir);
+    countWriter(target);
+  }
+  for (const node of ready) {
+    const target = writerTarget(node.cwd || cwd, cache);
+    targets.set(node, target);
+    countWriter(target);
+  }
+  return { active, targets, repoCounts };
+}
+
+function useManagedWorktree(node) {
+  if (!node.worktree) node.autoWorktree = true;
+  node.worktree = true;
+  node.worktreeStrategy = "managed";
+}
 
 function nowIso() {
   return new Date().toISOString();
@@ -87,9 +145,10 @@ function normalizeNode(n) {
   for (const field of ["dependsOn", "fromWorkers", "attachArtifacts", "addDirs"]) {
     if (n[field] != null && !Array.isArray(n[field])) throw new Error(`${n.id}.${field} must be an array.`);
   }
-  for (const field of ["isolatedContext", "skipGitRepoCheck", "verdictRequired"]) {
+  for (const field of ["isolatedContext", "skipGitRepoCheck", "verdictRequired", "allowSharedCheckout"]) {
     if (n[field] != null && typeof n[field] !== "boolean") throw new Error(`${n.id}.${field} must be boolean.`);
   }
+  if (n.cwd != null && typeof n.cwd !== "string") throw new Error(`${n.id}.cwd must be a string.`);
   const reviewOf = n.reviewOf ?? null;
   if (reviewOf !== null && (typeof reviewOf !== "string" || !NODE_ID_RE.test(reviewOf))) {
     throw new Error(`Invalid reviewOf for "${n.id}".`);
@@ -108,6 +167,7 @@ function normalizeNode(n) {
     dependsOn: [...dependencies], inheritReports: n.inheritReports !== false,
     fromWorkers: n.fromWorkers || [], attachArtifacts: n.attachArtifacts || [],
     cwd: n.cwd || null, mode: n.mode || "exec", sandbox: n.sandbox || "read-only",
+    allowSharedCheckout: n.allowSharedCheckout ?? false,
     worktree: Boolean(n.worktree), worktreeStrategy: n.worktreeStrategy || (n.worktree ? "managed" : null),
     model: n.model || null, reasoningEffort: n.reasoningEffort || null, profile: n.profile || null,
     addDirs: n.addDirs || [], reviewTarget: n.reviewTarget || null, skipGitRepoCheck: n.skipGitRepoCheck,
@@ -200,6 +260,7 @@ function transition(node, state, reason = null) {
   node.state = state;
   node.finishedAt = ACTIVE.has(state) ? null : at;
   node.queueReason = null;
+  node.queuedReason = null;
   if (state === "ready" && reason !== "unreserved") node.readyAt = at;
   if (!ACTIVE.has(state)) node.nextAction = null;
 }
@@ -493,6 +554,7 @@ function dispatchOptions(ctx, node) {
     verifyCmd, verifyTimeoutSec, maxRevisions, dispatchId } = node;
   return {
     swarmId, name: node.workerName, role, sliceTarget, cwd, mode, sandbox, worktree, worktreeStrategy,
+    autoWorktree: node.autoWorktree === true, allowSharedCheckout: node.allowSharedCheckout === true,
     model, reasoningEffort, profile, addDirs, reviewTarget, skipGitRepoCheck, preset, qualityProfile,
     isolatedContext, verdictRequired, verifyCmd, verifyTimeoutSec, maxRevisions, fromWorkers, attachArtifacts,
     gatedCandidate: Boolean(verifyCmd || node.reviewerId || node.reviewOf || node.verdictRequired),
@@ -554,20 +616,23 @@ function clearIntent(node) {
 }
 
 function retryReason(err) {
+  if (err?.code === "NON_GIT_WRITER_BUSY" || err?.code === "WRITER_CHECKOUT_BUSY") return SERIALIZED;
   const message = err?.message || String(err);
   if (err?.code === "CAPACITY_EXHAUSTED" || /Concurrency cap exceeded/.test(message)) return "global_capacity";
   if (err?.code === "LOCK_TIMEOUT" || /Timed out acquiring lock/.test(message)) return "lock_timeout";
   return null;
 }
 
-function dispatch(ctx, node) {
+function dispatch(ctx, node, isolate) {
   const { dataDir, swarmId } = ctx;
   const previous = readJsonSafe(path.join(workerDir(dataDir, swarmId, node.workerName), "meta.json"));
   node.nextAction ||= "spawn";
   if (node.nextAction === "retry") {
-    node.nextAction = previous?.status === "waiting" ? "resume" : "spawn";
+    node.nextAction = previous?.status === "waiting" || (previous?.status === "paused" && previous.threadId)
+      ? "resume" : "spawn";
+    if (isolate && node.nextAction === "spawn") useManagedWorktree(node);
   }
-  if (node.nextAction !== "spawn" && (!previous || previous.turnCount !== node.turn ||
+  if ((node.nextAction !== "spawn" || previous?.status === "paused") && (!previous || previous.turnCount !== node.turn ||
       previous.pipelineRef?.pipelineId !== ctx.pipeline.pipelineId || previous.pipelineRef?.nodeId !== node.id)) {
     return fail(node, "EXECUTION_MISMATCH", "Worker advanced outside this pipeline. Cannot resume the pinned turn.");
   }
@@ -586,6 +651,10 @@ function dispatch(ctx, node) {
       recoverDispatch(ctx, node, true);
       if (node.state === "ready") {
         node.queueReason = reason;
+        if (reason === SERIALIZED) {
+          node.queuedReason = reason;
+          return;
+        }
         return reason;
       }
     } else {
@@ -664,10 +733,20 @@ function advancePipeline(dataDir, swarmId, pipelineId, dispatchLimit) {
     propagate(ctx);
     let occupied = pipeline.nodes.filter(n => occupiesSlot(ctx, n)).length;
     const limit = pipeline.maxParallel ?? DEFAULT_MAX_CONCURRENT;
+    const writers = planWriters(ctx);
     let deferred = null;
     for (const node of pipeline.nodes) {
       if (node.state !== "ready") continue;
       clearIntent(node);
+      const target = writers?.targets.get(node);
+      if (target && !target.repo && !node.allowSharedCheckout && writers.active.has(target.dir)) {
+        node.queueReason = node.queuedReason = SERIALIZED;
+        continue;
+      }
+      node.queuedReason = null;
+      // Keep the decision even if a slot limit delays this spawn until its peer finishes.
+      const isolate = target?.repo && !node.allowSharedCheckout && writers.repoCounts.get(target.repo) > 1;
+      if (isolate && node.nextAction === "spawn") useManagedWorktree(node);
       if (occupied >= limit || deferred) {
         node.queueReason = deferred || "max_parallel";
         continue;
@@ -677,8 +756,9 @@ function advancePipeline(dataDir, swarmId, pipelineId, dispatchLimit) {
         continue;
       }
       // Avoid paying the same lock timeout for every member of a large batch.
-      deferred = dispatch(ctx, node);
+      deferred = dispatch(ctx, node, isolate);
       if (OCCUPIED.has(node.state)) {
+        if (target) writers.active.add(target.dir);
         occupied++;
         dispatchLimit--;
       }
@@ -782,6 +862,7 @@ export function createPipeline(dataDir, { swarmId, name, nodes, fanOut, reduce, 
     ? Math.min(swarmTier?.maxConcurrent ?? DEFAULT_MAX_CONCURRENT, getMaxConcurrent(dataDir, globalTier))
     : DEFAULT_MAX_CONCURRENT);
   for (const node of normalized) {
+    node.reasoningEffort ||= swarm.defaultReasoningEffort || "medium";
     node.maxRevisions ??= node.verifyCmd ? (tier?.defaultMaxRevisions ?? 1) : 0;
     node.maxReviewRounds ??= node.reviewOf || node.reviewerId ? (tier?.defaultMaxReviewRounds ?? 2) : 0;
   }
