@@ -1,1690 +1,637 @@
-import {
-  App,
-  applyDocumentTheme,
-  applyHostFonts,
-  applyHostStyleVariables,
-} from "@modelcontextprotocol/ext-apps";
+import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 
 let app = null;
+const seqs = { connect: 0, state: 0, detail: 0 };
+const timers = { poll: null, countdown: null, toast: null };
+const lastHtml = new WeakMap();
+const blankInspector = () => ({ worker: null, tab: "output", raw: false, detail: null, sig: "", loading: false, error: null });
 
 const state = {
-  connected: false,
-  connecting: false,
-  canCallServer: true,
-  data: null,
-  topView: "swarm", // "fleet" | "swarm"
-  selectedSwarmId: null,
-  pendingJump: null,
-  fleetFilter: "all",
-  rosterFilter: "all",
-  issuesFirst: false,
-  fleetScroll: 0,
-  viewMode: "worker", // "worker" | "board" | "artifacts" | "pipelines"
-  selectedWorker: null,
-  selectedTurn: null,
-  selectedArtifactId: null,
-  artifactPages: null, // { swarmId, artifactId, artifact, content, nextOffsetBytes, totalBytes, eof, sha256 }
-  loadingArtifact: false,
-  activeTab: "output", // "output" | "timeline" | "prompt" | "stderr"
-  showRawOutput: false,
-  showRawEvents: false,
-  workerDetail: null,
-  detailWasLive: false,
-  detailError: null,
-  loadingDetail: false,
-  autoRefresh: true,
-  busyAction: false,
-  pendingTier: null,
-  selectedComposerModel: "",
-  composerModelSig: "",
-  confirmKillAllUntil: 0,
-  lastUpdatedText: "",
-  error: null,
+  connected: false, connecting: false, canCallServer: true,
+  data: null, swarm: null, models: [], selectedSwarmId: null,
+  activeTab: "overview", selectedChannel: "*", expandedPosts: new Set(),
+  inspector: blankInspector(), autoRefresh: true, busyAction: false,
+  confirmKill: null, composerChannel: "main", error: null, lastUpdated: "",
 };
 
-let pollTimer = null;
-let stateReqSeq = 0;
-let detailReqSeq = 0;
-let artifactReqSeq = 0;
-let connectGen = 0;
-let loadingDetailKey = null;
-
-function esc(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function fmtDuration(startIso, endIso) {
-  if (!startIso) return "-";
-  const s = Date.parse(startIso);
-  const e = endIso ? Date.parse(endIso) : Date.now();
-  if (Number.isNaN(s) || Number.isNaN(e)) return "-";
-  const sec = Math.max(0, Math.round((e - s) / 1000));
-  if (sec < 60) return `${sec}s`;
-  const m = Math.floor(sec / 60);
-  return `${m}m${sec % 60}s`;
-}
-
-function fmtAge(iso) {
-  if (!iso) return "";
-  const ms = Date.parse(iso);
-  if (Number.isNaN(ms)) return "";
-  const sec = Math.max(0, Math.round((Date.now() - ms) / 1000));
-  if (sec < 5) return "刚刚";
-  if (sec < 60) return `${sec}s前`;
-  if (sec < 3600) return `${Math.floor(sec / 60)}m前`;
-  return `${Math.floor(sec / 3600)}h前`;
-}
-
-function fmtTime(iso) {
-  if (!iso) return "";
-  try {
-    return new Date(iso).toLocaleTimeString([], { hour12: false });
-  } catch {
-    return iso;
-  }
-}
-
-function fmtNum(n) {
-  if (!Number.isFinite(n)) return "0";
-  if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  return String(n);
-}
-
-function fmtBytes(b) {
-  if (!Number.isFinite(b)) return "0B";
-  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)}MB`;
-  if (b >= 1024) return `${(b / 1024).toFixed(1)}KB`;
-  return `${b}B`;
-}
-
-function statusLabel(st) {
-  if (st === "starting") return "启动中";
-  if (st === "running") return "运行中";
-  if (st === "cancelling") return "停止中";
-  if (st === "waiting") return "待命";
-  if (st === "succeeded" || st === "completed") return "完成";
-  if (st === "failed") return "失败";
-  if (st === "blocked") return "阻塞";
-  if (st === "ready") return "就绪";
-  if (st === "pending") return "等待依赖";
-  if (st === "dispatching") return "派发中";
-  if (st === "queued") return "排队中";
-  if (st === "verifying") return "验证中";
-  if (st === "awaiting_review") return "待评审";
-  if (st === "killed" || st === "cancelled") return "已停止";
-  return st || "-";
-}
-
-function badgeClassForState(st) {
-  if (["running", "starting", "ready", "dispatching", "verifying"].includes(st)) return "b-running";
-  if (st === "awaiting_review" || st === "queued" || st === "cancelling") return "b-warn";
-  if (st === "waiting" || st === "succeeded" || st === "completed") return "b-waiting";
-  if (st === "failed" || st === "blocked") return "b-failed";
-  return "b-neutral";
-}
-
-function isRunningStatus(st) {
-  return st === "running" || st === "starting";
-}
-
-function workerStatus(w) {
-  // A cancellation request can precede the terminal status by several polls.
-  const stopping = w.cancelRequested || w.quality?.state === "cancelling" || w.quality?.status === "cancelling";
-  return isRunningStatus(w.status) && stopping ? "cancelling" : w.status;
-}
-
-function statusBadge(status) {
-  return `<span class="badge ${badgeClassForState(status)}">${esc(statusLabel(status))}</span>`;
-}
+const $ = (id) => document.getElementById(id);
+const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
+const badge = (text, cls = "b-muted") => `<span class="badge ${cls}">${esc(text)}</span>`;
+const workerLink = (name, tab = "output") => `<button class="btn-link" type="button" data-inspect="${esc(name)}" data-inspect-tab="${esc(tab)}">@${esc(name)}</button>`;
+const retryLeft = (ms) => `${Math.max(0, Math.ceil((ms - Date.now()) / 1000))}s`;
+const fmtNum = (n) => (!Number.isFinite(n) ? "0" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
+const fmtTime = (iso) => (iso && !Number.isNaN(Date.parse(iso)) ? new Date(iso).toLocaleTimeString([], { hour12: false }) : "");
+const emptyBox = (title, sub = "", btn = "") => `<div class="empty">${title ? `<div class="empty-title">${title}</div>` : ""}${sub ? `<div class="muted">${sub}</div>` : ""}${btn}</div>`;
+const cardBox = (left, right, body = "") => `<div class="card"><div class="row between">${left}${right}</div>${body}</div>`;
+const closeInst = (inst) => Promise.resolve(inst?.close?.()).catch(() => {});
 
 function showToast(msg) {
-  const el = document.getElementById("toast");
+  const el = $("toast");
   if (!el) return;
   el.textContent = msg;
   el.classList.add("show");
-  clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => el.classList.remove("show"), 2800);
+  clearTimeout(timers.toast);
+  timers.toast = setTimeout(() => el.classList.remove("show"), 2800);
+}
+
+function updateSlot(el, html, keepScroll = false) {
+  if (!el || lastHtml.get(el) === html) return false;
+  const prevY = keepScroll ? el.scrollTop : 0;
+  const prevX = keepScroll ? el.querySelector(".table-wrap")?.scrollLeft || 0 : 0;
+  lastHtml.set(el, html);
+  el.innerHTML = html;
+  if (keepScroll) {
+    el.scrollTop = prevY;
+    if (el.querySelector(".table-wrap")) el.querySelector(".table-wrap").scrollLeft = prevX;
+  }
+  return true;
+}
+
+function formatPostText(text) {
+  const re = /(?<![A-Za-z0-9_.-])(@#[a-z0-9][a-z0-9_-]{0,23}|@[a-z0-9][a-z0-9_-]{0,23})\b|\[(done|stall)\]/gi;
+  return esc(text).replace(re, (_, m, tag) =>
+    m ? `<span class="${m.startsWith("@#") ? "tok-ch" : "tok-at"}">${m}</span>` : `<span class="${tag.toLowerCase() === "done" ? "tok-done" : "tok-stall"}">[${tag}]</span>`
+  );
 }
 
 function renderMarkdown(md) {
-  const src = String(md || "").replace(/\r\n/g, "\n");
-  const lines = src.split("\n");
+  const inline = (s) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   const out = [];
-  let inCode = false;
-  let codeLines = [];
-  let inList = false;
-  let tableRows = [];
-
-  const formatInline = (txt) => {
-    let s = esc(txt);
-    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
-    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    return s;
-  };
-
-  const flushList = () => {
-    if (inList) {
-      out.push("</ul>");
-      inList = false;
+  String(md || "").replace(/\r\n/g, "\n").split(/```[^\n]*\n?/).forEach((seg, idx) => {
+    if (idx % 2 === 1) return out.push(`<pre><code>${esc(seg.replace(/\n$/, ""))}</code></pre>`);
+    let inList = false;
+    const endList = () => { if (inList) out.push("</ul>"); inList = false; };
+    for (const line of seg.split("\n")) {
+      const h = line.match(/^(#{1,3})\s+(.+)$/);
+      if (h) { endList(); out.push(`<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`); }
+      else if (/^\s*[-*]\s+/.test(line)) { if (!inList) out.push("<ul>"); inList = true; out.push(`<li>${inline(line.replace(/^\s*[-*]\s+/, ""))}</li>`); }
+      else { endList(); if (line.trim()) out.push(`<p>${inline(line)}</p>`); }
     }
-  };
-
-  const flushTable = () => {
-    if (tableRows.length === 0) return;
-    const rows = tableRows.filter((r) => !/^\s*\|?[\s:|-]+\|?\s*$/.test(r));
-    if (rows.length > 0) {
-      const parseCells = (r) =>
-        r
-          .replace(/^\|/, "")
-          .replace(/\|$/, "")
-          .split("|")
-          .map((c) => c.trim());
-      const head = parseCells(rows[0]);
-      out.push("<table><thead><tr>" + head.map((c) => `<th>${formatInline(c)}</th>`).join("") + "</tr></thead><tbody>");
-      for (let i = 1; i < rows.length; i++) {
-        const cells = parseCells(rows[i]);
-        out.push("<tr>" + cells.map((c) => `<td>${formatInline(c)}</td>`).join("") + "</tr>");
-      }
-      out.push("</tbody></table>");
-    }
-    tableRows = [];
-  };
-
-  for (const line of lines) {
-    if (line.trimStart().startsWith("```")) {
-      flushList();
-      flushTable();
-      if (!inCode) {
-        inCode = true;
-        codeLines = [];
-      } else {
-        out.push(`<pre><code>${esc(codeLines.join("\n"))}</code></pre>`);
-        inCode = false;
-        codeLines = [];
-      }
-      continue;
-    }
-    if (inCode) {
-      codeLines.push(line);
-      continue;
-    }
-    if (/^\s*\|.+\|\s*$/.test(line)) {
-      flushList();
-      tableRows.push(line);
-      continue;
-    } else {
-      flushTable();
-    }
-    const hMatch = line.match(/^(#{1,3})\s+(.+)$/);
-    if (hMatch) {
-      flushList();
-      const lvl = hMatch[1].length;
-      out.push(`<h${lvl}>${formatInline(hMatch[2])}</h${lvl}>`);
-      continue;
-    }
-    const liMatch = line.match(/^\s*[-*]\s+(.+)$/);
-    if (liMatch) {
-      if (!inList) {
-        out.push("<ul>");
-        inList = true;
-      }
-      out.push(`<li>${formatInline(liMatch[1])}</li>`);
-      continue;
-    }
-    flushList();
-    if (line.trim() === "") continue;
-    out.push(`<p>${formatInline(line)}</p>`);
-  }
-  if (inCode) {
-    out.push(`<pre><code>${esc(codeLines.join("\n"))}</code></pre>`);
-  }
-  flushList();
-  flushTable();
-  return out.join("") || `<p>${esc(src)}</p>`;
+    endList();
+  });
+  return out.join("") || `<p class="muted">No output yet.</p>`;
 }
+
+function normalizeSwarm(raw) {
+  if (!raw?.meta) return null;
+  const toList = (v) => (Array.isArray(v) ? v : v && typeof v === "object" ? Object.values(v) : []);
+  const posts = Array.isArray(raw.board) ? raw.board : toList(raw.board?.posts);
+  const rank = (m) => (m.name === "coordinator" ? -1 : m.killed || m.state === "killed" ? 3 : m.state === "working" ? 0 : m.retrying ? 1 : 2);
+  const members = toList(raw.members).sort((a, b) => rank(a) - rank(b) || String(a.name).localeCompare(String(b.name)));
+  const counts = new Map();
+  for (const p of posts) counts.set(p.channel || "main", (counts.get(p.channel || "main") || 0) + 1);
+  const chMap = new Map(toList(raw.channels).filter((c) => c?.name).map((c) => [c.name, { ...c, postCount: c.postCount ?? counts.get(c.name) ?? 0 }]));
+  if (!chMap.has("main")) chMap.set("main", { name: "main", topic: "Main swarm board", archived: false, postCount: counts.get("main") || 0 });
+  const channels = [...chMap.values()].sort((a, b) =>
+    a.name === "main" ? -1 : b.name === "main" ? 1 : Number(Boolean(a.archived)) - Number(Boolean(b.archived)) || a.name.localeCompare(b.name)
+  );
+  return { meta: raw.meta, channels, members, memberByName: new Map(members.map((m) => [m.name, m])), posts, plan: raw.plan || null, worktreeOverview: raw.worktreeOverview || null };
+}
+
+function stateBadge(m) {
+  const st = m.killed ? "killed" : m.state || "waiting";
+  if (m.retrying) {
+    const ms = Date.parse(m.nextRetryAt);
+    const cd = Number.isFinite(ms) ? ` · <span data-retry-at="${ms}">${retryLeft(ms)}</span>` : "";
+    return `<span class="badge b-warn">retrying #${esc(m.retryCount || 1)}${cd}</span>`;
+  }
+  return badge(st, st === "working" ? "b-info" : st === "waiting" ? "b-ok" : st === "stopped" ? "b-warn" : "b-muted");
+}
+
+function hasActiveWork() {
+  return (state.data?.slots?.active || 0) > 0 || (state.data?.slots?.queued || 0) > 0 ||
+    Boolean(state.swarm?.members.some((m) => !m.killed && (m.state === "working" || m.retrying || m.queued)));
+}
+const workerSig = (m) => (m ? [m.state, m.retrying, m.turns, m.last_post_seq, m.lastActivity, m.lastError?.at].join("|") : "");
 
 function applyTheme(ctx) {
   if (!ctx) return;
-  if (ctx.theme) {
-    applyDocumentTheme(ctx.theme);
-    document.documentElement.setAttribute("data-theme", ctx.theme);
-  }
-  if (ctx.styles?.variables) {
-    applyHostStyleVariables(ctx.styles.variables);
-  }
-  if (ctx.styles?.css?.fonts) {
-    applyHostFonts(ctx.styles.css.fonts);
-  }
+  if (ctx.theme) { applyDocumentTheme(ctx.theme); document.documentElement.setAttribute("data-theme", ctx.theme); }
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts);
 }
 
 async function callAppTool(name, args = {}) {
-  if (!app || !state.connected) {
-    throw new Error("未连接到宿主 MCP 服务");
-  }
-  if (!state.canCallServer) {
-    throw new Error("当前视图不支持直接调用 MCP 工具");
-  }
+  if (!app || !state.connected) throw new Error("Not connected to MCP host");
+  if (!state.canCallServer) throw new Error("Server tools unavailable in this view");
   const res = await app.callServerTool({ name, arguments: args });
-  if (res?.isError) {
-    const errText = res?.content?.[0]?.text || `Tool ${name} failed`;
-    throw new Error(errText);
-  }
+  if (res?.isError) throw new Error(res?.content?.[0]?.text || `Tool ${name} failed`);
   if (res?.structuredContent) return res.structuredContent;
-  const txt = res?.content?.[0]?.text;
-  if (txt) {
-    try {
-      return JSON.parse(txt);
-    } catch {
-      return { text: txt };
-    }
-  }
-  return null;
-}
-
-function resetDetail() {
-  detailReqSeq++;
-  loadingDetailKey = null;
-  state.workerDetail = null;
-  state.detailWasLive = false;
-  state.detailError = null;
-  state.loadingDetail = false;
-}
-
-function resetSelection() {
-  resetDetail();
-  artifactReqSeq++;
-  state.loadingArtifact = false;
-  state.selectedWorker = null;
-  state.selectedTurn = null;
-  state.selectedArtifactId = null;
-  state.artifactPages = null;
-  state.activeTab = "output";
-  state.confirmKillAllUntil = 0;
-}
-
-function selectWorker(name, turn = null, tab = "output") {
-  resetDetail();
-  state.viewMode = "worker";
-  state.selectedWorker = name;
-  state.selectedTurn = turn;
-  state.activeTab = tab;
-  state.showRawEvents = false;
+  const text = res?.content?.[0]?.text;
+  if (!text) return null;
+  try { return JSON.parse(text); } catch { return { text }; }
 }
 
 function ingestState(payload) {
   if (!payload || typeof payload !== "object") return;
-  const prevSwarmId = state.data?.currentSwarm?.meta?.swarmId || null;
+  const prevId = state.swarm?.meta?.swarmId || null;
   state.data = payload;
+  state.swarm = normalizeSwarm(payload.currentSwarm);
+  const rawModels = Array.isArray(payload.models) ? payload.models : payload.models?.models || [];
+  state.models = rawModels.map((m) => {
+    const id = typeof m === "string" ? m : m?.id || m?.slug || m?.model || "";
+    return id ? { id, label: m?.displayName && m.displayName !== id ? `${m.displayName} (${id})` : id } : null;
+  }).filter(Boolean);
   state.error = null;
-  state.lastUpdatedText = fmtTime(payload.generatedAt || new Date().toISOString());
-
-  const nextSwarmId = payload.currentSwarm?.meta?.swarmId || null;
-  state.selectedSwarmId = nextSwarmId || payload.selectedSwarmId || payload.swarms?.[0]?.swarmId || null;
-  if (prevSwarmId !== nextSwarmId) resetSelection();
-
-  const workers = payload.currentSwarm?.workers || [];
-  // Consume only after clearing the previous swarm. A missing target must never
-  // silently redirect a Fleet click to the first running worker.
-  const jump = state.pendingJump;
-  if (jump) {
-    state.pendingJump = null;
-    if (nextSwarmId !== jump.swarmId || (jump.name && !workers.some(w => w.name === jump.name))) {
-      state.topView = "fleet";
-      showToast("目标蜂群或 worker 暂不可用");
-      return;
-    }
-    state.topView = "swarm";
-    state.rosterFilter = "all";
-    if (jump.name) selectWorker(jump.name, jump.turn);
-    else state.viewMode = "pipelines";
-    return;
-  }
-  if (state.viewMode === "worker") {
-    if (!state.selectedWorker || !workers.some((w) => w.name === state.selectedWorker)) {
-      const preferred = workers.find((w) => isRunningStatus(w.status)) || workers[0] || null;
-      selectWorker(preferred?.name ?? null);
-    }
+  state.lastUpdated = fmtTime(payload.generatedAt || new Date().toISOString());
+  const nextId = state.swarm?.meta?.swarmId || null;
+  state.selectedSwarmId = nextId || payload.selectedSwarmId || payload.swarms?.[0]?.swarmId || null;
+  if (prevId !== nextId) {
+    Object.assign(state, { selectedChannel: "*", confirmKill: null, composerChannel: "main", inspector: blankInspector() });
+    state.expandedPosts.clear();
+    if ($("composer-channel")) $("composer-channel").dataset.sig = "";
   }
 }
 
-function matchesDetail(detail, swarmId, name, turn) {
-  return Boolean(detail && detail.swarm?.swarmId === swarmId && detail.worker?.name === name && detail.turn === turn);
-}
-
-async function loadWorkerDetail() {
-  const swarmId = state.data?.currentSwarm?.meta?.swarmId;
-  const name = state.selectedWorker;
-  const worker = state.data?.currentSwarm?.workers?.find(w => w.name === name);
-  const reqTurn = state.selectedTurn ?? worker?.turnCount ?? 1;
-  if (!swarmId || !name || state.topView !== "swarm" || state.viewMode !== "worker" || !state.connected || !state.canCallServer) return;
-  const key = JSON.stringify([swarmId, name, reqTurn]);
-  if (loadingDetailKey === key) return;
-
-  const mySeq = ++detailReqSeq;
-  loadingDetailKey = key;
-  state.loadingDetail = true;
-  state.detailError = null;
-  if (!state.workerDetail) render();
+async function loadWorkerDetail(force = false) {
+  const ins = state.inspector;
+  const member = state.swarm?.memberByName.get(ins.worker);
+  if (!state.swarm || !ins.worker || !state.connected || !state.canCallServer) return;
+  if (!member) { ins.worker = null; return render(); }
+  const sig = workerSig(member);
+  const same = ins.detail?.swarmId === state.swarm.meta.swarmId && ins.detail?.member?.name === ins.worker;
+  if (!force && same && sig === ins.sig && member.state !== "working") return;
+  const seq = ++seqs.detail;
+  ins.loading = true;
+  ins.error = null;
+  if (!same) { ins.detail = null; render(); }
   try {
-    const detail = await callAppTool("app_read_worker", {
-      swarmId,
-      name,
-      turn: reqTurn,
-    });
-    if (
-      mySeq === detailReqSeq &&
-      state.data?.currentSwarm?.meta?.swarmId === swarmId &&
-      state.selectedWorker === name &&
-      (state.selectedTurn ?? state.data.currentSwarm.workers.find(w => w.name === name)?.turnCount ?? 1) === reqTurn
-    ) {
-      if (!matchesDetail(detail, swarmId, name, reqTurn)) throw new Error(`未收到 Turn ${reqTurn} 的匹配详情`);
-      state.workerDetail = detail;
-      state.detailWasLive = reqTurn === worker?.turnCount && isRunningStatus(worker.status);
-    }
+    const detail = await callAppTool("app_read_worker", { swarmId: state.swarm.meta.swarmId, name: ins.worker });
+    if (seq === seqs.detail) Object.assign(ins, { detail, sig });
   } catch (err) {
-    if (mySeq === detailReqSeq) {
-      state.detailError = `读取 @${name} T${reqTurn} 失败: ${err.message}`;
-    }
+    if (seq === seqs.detail) ins.error = err.message;
   } finally {
-    if (mySeq === detailReqSeq) {
-      state.loadingDetail = false;
-      loadingDetailKey = null;
-      render();
-    }
-  }
-}
-
-async function loadArtifact(artifactId, { append = false } = {}) {
-  const swarmId = state.data?.currentSwarm?.meta?.swarmId;
-  if (!swarmId || !artifactId || !state.connected || !state.canCallServer) return;
-
-  const offsetBytes =
-    append && state.artifactPages && state.artifactPages.artifactId === artifactId
-      ? state.artifactPages.nextOffsetBytes
-      : 0;
-
-  const mySeq = ++artifactReqSeq;
-  if (!append) state.artifactPages = null;
-  state.loadingArtifact = true;
-  state.selectedArtifactId = artifactId;
-  render();
-
-  try {
-    const page = await callAppTool("app_read_artifact", {
-      swarmId,
-      artifactId,
-      offsetBytes,
-      maxBytes: 24576,
-    });
-    if (mySeq !== artifactReqSeq || state.selectedArtifactId !== artifactId || state.data?.currentSwarm?.meta?.swarmId !== swarmId) return;
-    if (append && state.artifactPages && state.artifactPages.artifactId === artifactId) {
-      if (page.sha256 !== state.artifactPages.sha256) throw new Error("产物校验值已变化，请重新打开");
-      state.artifactPages = {
-        ...page,
-        swarmId,
-        artifactId,
-        content: state.artifactPages.content + (page.content || ""),
-      };
-    } else {
-      state.artifactPages = { ...page, swarmId, artifactId };
-    }
-  } catch (err) {
-    if (mySeq === artifactReqSeq) {
-      showToast(`读取产物失败: ${err.message}`);
-    }
-  } finally {
-    if (mySeq === artifactReqSeq) {
-      state.loadingArtifact = false;
-      render();
-    }
+    if (seq === seqs.detail) { ins.loading = false; render(); }
   }
 }
 
 async function refreshState({ silent = false } = {}) {
-  if (!state.connected) {
-    await boot();
-    return;
-  }
+  if (!state.connected) return boot();
   if (!state.canCallServer) return;
-
-  clearTimeout(pollTimer);
-  const reqSwarmId = state.selectedSwarmId;
-  const mySeq = ++stateReqSeq;
+  clearTimeout(timers.poll);
+  const reqId = state.selectedSwarmId;
+  const seq = ++seqs.state;
   try {
-    const payload = await callAppTool("app_get_state", {
-      ...(reqSwarmId ? { swarmId: reqSwarmId } : {}),
-    });
-    if (mySeq !== stateReqSeq || state.selectedSwarmId !== reqSwarmId) return;
+    const payload = await callAppTool("app_get_state", reqId ? { swarmId: reqId } : {});
+    if (seq !== seqs.state || state.selectedSwarmId !== reqId) return;
     ingestState(payload);
-
-    const curW = payload?.currentSwarm?.workers?.find((w) => w.name === state.selectedWorker);
-    const curSwarmId = payload?.currentSwarm?.meta?.swarmId;
-    const turn = state.selectedTurn ?? curW?.turnCount ?? 1;
-    const historical = turn < curW?.turnCount;
-    const detailMatches = matchesDetail(state.workerDetail, curSwarmId, curW?.name, turn);
-    const previous = state.workerDetail?.worker;
-    // A pinned live turn may have ended between polls. Fetch its final snapshot
-    // once, then ignore changes to the worker's later turns.
-    const needsUpdate = historical ? state.detailWasLive : isRunningStatus(curW?.status) || previous?.status !== curW?.status;
-
-    if (
-      state.topView === "swarm" &&
-      state.viewMode === "worker" &&
-      curW &&
-      (!detailMatches || !silent || needsUpdate)
-    ) {
-      if (!detailMatches) state.workerDetail = null;
-      if (state.workerDetail || state.loadingDetail) render();
-      await loadWorkerDetail();
-    } else render();
+    render({ silent });
+    const m = state.inspector.worker && state.swarm?.memberByName.get(state.inspector.worker);
+    if (m && (workerSig(m) !== state.inspector.sig || m.state === "working" || !silent)) await loadWorkerDetail(!silent);
   } catch (err) {
-    if (mySeq === stateReqSeq) {
+    if (seq === seqs.state) {
       state.error = err.message;
-      if (state.pendingJump) {
-        state.pendingJump = null;
-        state.selectedSwarmId = state.data?.currentSwarm?.meta?.swarmId ?? null;
-      }
-      if (!silent) showToast(`刷新失败: ${err.message}`);
-      render();
+      if (!silent) showToast(`Refresh failed: ${err.message}`);
+      render({ silent });
     }
   } finally {
-    if (mySeq === stateReqSeq) schedulePoll();
+    if (seq === seqs.state) schedulePoll();
   }
-}
-
-function activeFleet(data) {
-  const stats = data?.fleetStats;
-  return Boolean((stats?.occupied ?? data?.globalRunningCount ?? data?.fleet?.length) ||
-    (stats?.queued ?? data?.queue?.length) || stats?.verifying || stats?.awaitingReview);
 }
 
 function schedulePoll() {
-  clearTimeout(pollTimer);
-  if (document.hidden || !state.autoRefresh || !state.connected || !state.canCallServer) return;
-  pollTimer = setTimeout(() => void refreshState({ silent: true }), activeFleet(state.data) ? 2500 : 8000);
+  clearTimeout(timers.poll);
+  if (!document.hidden && state.autoRefresh && state.connected && state.canCallServer) {
+    timers.poll = setTimeout(() => void refreshState({ silent: true }), hasActiveWork() ? 1500 : 8000);
+  }
 }
 
+function updateCountdowns() {
+  clearInterval(timers.countdown);
+  const tick = () => {
+    const nodes = document.querySelectorAll("[data-retry-at]");
+    if (!nodes.length || document.hidden) return clearInterval(timers.countdown);
+    for (const el of nodes) el.textContent = retryLeft(Number(el.dataset.retryAt));
+  };
+  tick();
+  if (!document.hidden && document.querySelector("[data-retry-at]")) timers.countdown = setInterval(tick, 1000);
+}
+
+async function runBusy(fn, errLabel, afterRender = render) {
+  if (state.busyAction || !state.connected || !state.canCallServer) return;
+  state.busyAction = true;
+  afterRender();
+  try { await fn(); await refreshState({ silent: true }); }
+  catch (err) { showToast(`${errLabel}: ${err.message}`); }
+  finally { state.busyAction = false; afterRender(); }
+}
+
+function changeQuotaTier(tier) {
+  const choice = state.data?.quotaTiers?.find((t) => t.id === tier);
+  if (!choice) return;
+  void runBusy(async () => {
+    const res = await callAppTool("app_set_tier", { tier });
+    if (res?.quotaTier && state.data) state.data.quotaTier = res.quotaTier;
+    if (res?.maxConcurrent != null && state.data?.slots) state.data.slots.max = res.maxConcurrent;
+    const locked = state.data?.quotaTier?.source === "env";
+    showToast(locked ? `Saved ${choice.shortLabel} (CODEX_SWARM_TIER env active)` : `Quota tier: ${choice.shortLabel || choice.id}`);
+  }, "Set tier failed");
+}
+
+function postComposerMessage() {
+  const input = $("composer-input");
+  const swarmId = state.swarm?.meta?.swarmId;
+  const text = input?.value.trim();
+  const channel = $("composer-channel")?.value || state.composerChannel || "main";
+  if (!text || !swarmId) return;
+  void runBusy(async () => {
+    await callAppTool("app_post_message", { swarmId, channel, text });
+    input.value = "";
+    showToast(`Posted to #${channel}`);
+  }, "Post failed", syncComposer);
+}
+
+function runWorkerAction(action, name, extra = {}) {
+  const swarmId = state.swarm?.meta?.swarmId;
+  if (!swarmId || !name) return;
+  if (action === "kill") {
+    if (state.confirmKill?.name !== name || Date.now() > state.confirmKill.until) {
+      state.confirmKill = { name, until: Date.now() + 4500 };
+      render();
+      showToast(`Click Kill again to terminate @${name} and delete its worktree`);
+      setTimeout(() => { if (state.confirmKill?.name === name && Date.now() >= state.confirmKill.until) { state.confirmKill = null; render(); } }, 4600);
+      return;
+    }
+    state.confirmKill = null;
+  }
+  void runBusy(async () => {
+    await callAppTool("app_worker_action", { swarmId, action, name, ...extra });
+    showToast(action === "kill" ? `Killed @${name}` : action === "interrupt" ? `Interrupted @${name}` : `Model @${name}: ${extra.model || "default"}`);
+  }, `${action} @${name} failed`);
+}
+
+function openInspector(name, tab = "output") {
+  if (!state.swarm?.memberByName.has(name) || name === "coordinator") return;
+  const changed = state.inspector.worker !== name;
+  state.inspector = changed ? { ...blankInspector(), worker: name, tab } : { ...state.inspector, tab };
+  render();
+  void loadWorkerDetail(changed);
+}
+
+function workerActionBtns(m, live, showInspect = false) {
+  const confirming = state.confirmKill?.name === m.name && Date.now() <= state.confirmKill.until;
+  const dis = state.busyAction ? " disabled" : "";
+  return [
+    showInspect ? `<button class="btn btn-xs" type="button" data-inspect="${esc(m.name)}">Inspect</button>` : "",
+    live && m.state === "working" ? `<button class="btn btn-xs b-warn" type="button" data-interrupt="${esc(m.name)}"${dis}>Interrupt</button>` : "",
+    live ? `<button class="btn btn-xs b-err" type="button" data-kill="${esc(m.name)}"${dis}>${confirming ? "Confirm Kill" : "Kill"}</button>` : "",
+  ].join("");
+}
+
+function renderTopbar(data) {
+  const { active = 0, max = data?.quotaTier?.maxConcurrent || 24, queued = 0 } = data?.slots || {};
+  const working = active > 0 || Boolean(state.swarm?.members.some((m) => !m.killed && m.state === "working"));
+  const pending = queued > 0 || Boolean(state.swarm?.members.some((m) => !m.killed && m.retrying));
+  const pillCls = active >= max ? "b-err" : active >= Math.ceil(max * 0.75) ? "b-warn" : "";
+  const swarms = data?.swarms || [];
+  const swarmOpts = swarms.length
+    ? swarms.map((s) => {
+        const live = s.liveCount ?? s.workerCount ?? s.memberCount ?? 0;
+        const busy = s.workingCount ?? s.runningCount ?? 0;
+        const label = `${s.title || s.swarmId} [${busy > 0 ? `${busy}/${live}` : live}]${s.doneAt ? " ✓" : ""}`;
+        return `<option value="${esc(s.swarmId)}"${s.swarmId === state.selectedSwarmId ? " selected" : ""}>${esc(label)}</option>`;
+      }).join("")
+    : `<option value="">No swarms yet</option>`;
+  const tiers = data?.quotaTiers || [];
+  const tierDis = state.busyAction || !state.connected || !state.canCallServer ? " disabled" : "";
+  const tierTitle = data?.quotaTier?.source === "env" ? "CODEX_SWARM_TIER env active; saves to settings.json" : "Global quota tier";
+  const tierHtml = tiers.length
+    ? `<select id="tier-select" class="ctrl-select" aria-label="Quota tier" title="${esc(tierTitle)}"${tierDis}>${tiers.map((t) => `<option value="${esc(t.id)}"${t.id === data?.quotaTier?.id ? " selected" : ""}>${esc(t.shortLabel || t.label || t.id)}</option>`).join("")}</select>`
+    : "";
+  return `<div class="topbar">
+    <div class="brand"><span class="dot ${working ? "d-working pulse" : pending ? "d-stopped pulse" : "d-waiting"}"></span><span>Codex Swarm</span></div>
+    <select id="swarm-select" class="ctrl-select" aria-label="Select swarm">${swarmOpts}</select>
+    <div class="grow"></div>
+    <span class="slot-pill ${pillCls}" title="Global concurrency slots">${esc(active)}/${esc(max)}${queued > 0 ? ` +${esc(queued)} queued` : ""}</span>
+    ${tierHtml}
+    <button id="btn-live" class="btn btn-xs" type="button" aria-pressed="${state.autoRefresh}"><span class="dot ${state.autoRefresh ? "d-waiting" : "d-killed"}"></span>${state.autoRefresh ? "Live" : "Paused"}</button>
+    <button id="btn-refresh" class="btn btn-xs" type="button">Refresh</button>
+  </div>${state.error ? `<div class="error-bar" role="status">Sync error: ${esc(state.error)}</div>` : ""}`;
+}
+
+function renderTabs(swarm) {
+  if (!swarm) return "";
+  const live = swarm.members.filter((m) => m.name !== "coordinator" && !m.killed);
+  const working = live.filter((m) => m.state === "working").length;
+  const alerts = live.filter((m) => m.lastError || m.retrying).length + (swarm.worktreeOverview?.status && swarm.worktreeOverview.status !== "clean" ? 1 : 0);
+  const tabs = [["overview", "Overview", alerts > 0 ? badge(alerts, "b-warn") : ""], ["board", "Board", badge(swarm.posts.length)], ["members", "Members", badge(`${working}/${live.length}`, working > 0 ? "b-info" : "b-muted")]];
+  const cwdBase = swarm.meta.cwd ? swarm.meta.cwd.split("/").filter(Boolean).pop() : "";
+  const buttons = tabs.map(([id, label, b]) => `<button class="tab-btn ${state.activeTab === id ? "active" : ""}" type="button" role="tab" aria-selected="${state.activeTab === id}" data-tab="${id}">${label}${b}</button>`).join("");
+  const meta = `${swarm.meta.doneAt ? badge("Done", "b-ok") : ""}${cwdBase ? `<span class="mono" title="${esc(swarm.meta.cwd)}">${esc(cwdBase)}</span>` : ""}${state.lastUpdated ? `<span>${esc(state.lastUpdated)}</span>` : ""}`;
+  return `<div class="tab-bar" role="tablist">${buttons}<div class="tab-meta">${meta}</div></div>`;
+}
+
+function deriveThreadStatus(names, swarm) {
+  const members = names.map((n) => swarm.memberByName.get(n)).filter(Boolean);
+  if (!members.length) return ["pending", "b-muted"];
+  if (members.some((m) => !m.killed && m.state === "working")) return ["working", "b-info"];
+  if (members.some((m) => !m.killed && m.retrying)) return ["retrying", "b-warn"];
+  if (members.some((m) => !m.killed && m.lastError)) return ["error", "b-err"];
+  const stalls = swarm.posts.filter((p) => p.kind === "stall" || /\[stall\]/i.test(p.text || ""));
+  if (members.some((m) => !m.killed && stalls.some((p) => p.seq > (m.last_post_seq || 0) && (p.mentions?.members?.includes(m.name) || (p.text || "").includes(`@${m.name}`))))) return ["stalled", "b-warn"];
+  const live = members.filter((m) => !m.killed);
+  const isDone = (n) => swarm.posts.some((p) => p.agent === n && /\[done\]/i.test(p.text || ""));
+  if (swarm.meta.doneAt || !live.length || live.every((m) => isDone(m.name))) return ["done", "b-ok"];
+  return live.some((m) => m.state === "stopped") ? ["stopped", "b-warn"] : ["waiting", "b-ok"];
+}
+
+function renderOverview(swarm) {
+  const parts = [];
+  const wt = swarm.worktreeOverview;
+  if (wt?.status && wt.status !== "clean") {
+    const items = (wt.overlaps || []).slice(0, 6).map((ov) =>
+      ov?.a && ov?.b
+        ? `<div class="mono">${workerLink(ov.a, "git")} ↔ ${workerLink(ov.b, "git")}: ${esc((ov.paths || []).slice(0, 4).join(", "))}</div>`
+        : `<div class="mono">${esc(typeof ov === "string" ? ov : ov.path || "")}${(ov?.workers || []).length ? ` (${ov.workers.map((w) => workerLink(w, "git")).join(", ")})` : ""}</div>`
+    ).join("");
+    const manual = Array.isArray(wt.manualReviewRequired) ? wt.manualReviewRequired.length > 0 : Boolean(wt.manualReviewRequired);
+    parts.push(`<div class="banner ${wt.status === "overlap" ? "danger" : ""}"><div class="banner-title">Worktree ${esc(wt.status)}${manual ? " · manual review required" : ""}</div>${items || `<div class="muted">Inspect worker Git tabs before integrating.</div>`}</div>`);
+  }
+  const live = swarm.members.filter((m) => m.name !== "coordinator" && !m.killed);
+  const taskRow = (name, m, desc, done = false, tab = "output") =>
+    `<div class="task-row"><div class="grow"><div class="row"><span class="dot d-${esc(m?.killed ? "killed" : m?.state || "waiting")}"></span>${workerLink(name, tab)}${done ? badge("done", "b-ok") : ""}</div>${desc ? `<div class="muted trunc">${esc(desc)}</div>` : ""}</div>${m ? stateBadge(m) : badge("unspawned")}</div>`;
+  const errWorkers = live.filter((m) => m.lastError || m.retrying);
+  const stalls = swarm.posts.filter((p) => p.kind === "stall" || /\[stall\]/i.test(p.text || "")).slice(-3).reverse();
+  if (errWorkers.length || stalls.length) {
+    const errRows = errWorkers.map((m) => taskRow(m.name, m, m.lastError?.message || m.lastActivity || "Retrying turn", false, "activity")).join("");
+    const stallRows = stalls.map((p) => `<div class="task-row"><div class="grow"><span class="mono">#${esc(p.seq)}</span> <span class="muted">${esc(fmtTime(p.ts))}</span><div class="post-body">${formatPostText(p.text)}</div></div><button class="btn btn-xs" type="button" data-jump-channel="${esc(p.channel || "main")}">Board</button></div>`).join("");
+    parts.push(`<div class="banner"><div class="banner-title">Stalls &amp; Errors</div>${errRows}${stallRows}</div>`);
+  }
+  if (swarm.plan) {
+    const goal = typeof swarm.plan.goal === "string" ? { title: swarm.plan.goal, line: "" } : swarm.plan.goal || {};
+    const tasks = swarm.plan.tasks || {}, covered = new Set();
+    const working = live.filter((m) => m.state === "working").length;
+    parts.push(cardBox(`<strong>${esc(goal.title || swarm.meta.title)}</strong>`, badge(swarm.meta.doneAt ? "Completed" : `${working} working · ${live.length} live`, swarm.meta.doneAt ? "b-ok" : "b-info"), goal.line ? `<div class="muted mt">${esc(goal.line)}</div>` : ""));
+    const cards = (swarm.plan.threads || []).map((th) => {
+      const names = Array.isArray(th.tasks) ? th.tasks : [];
+      names.forEach((n) => covered.add(n));
+      const [stLabel, stCls] = deriveThreadStatus(names, swarm);
+      const rows = names.map((n) => taskRow(n, swarm.memberByName.get(n), tasks[n] || swarm.memberByName.get(n)?.lastActivity || "", swarm.posts.some((p) => p.agent === n && /\[done\]/i.test(p.text || "")))).join("");
+      return cardBox(`<strong>${esc(th.title || th.id)}</strong>`, badge(stLabel, stCls), `${th.goal ? `<div class="muted">${esc(th.goal)}</div>` : ""}${rows}`);
+    });
+    const extras = live.filter((m) => !covered.has(m.name));
+    if (extras.length) cards.push(cardBox("<strong>Additional Workers</strong>", badge(extras.length), extras.map((m) => taskRow(m.name, m, m.lastActivity || "")).join("")));
+    parts.push(`<div class="section-label">Outcome Threads</div><div class="thread-grid">${cards.join("")}</div>`);
+  } else {
+    const cnt = (st) => live.filter((m) => m.state === st).length;
+    parts.push(cardBox(`<strong>${esc(swarm.meta.title || swarm.meta.swarmId)}</strong>`, `<div class="row">${badge(`${cnt("working")} working`, "b-info")}${badge(`${cnt("waiting")} waiting`, "b-ok")}${cnt("stopped") ? badge(`${cnt("stopped")} stopped`, "b-warn") : ""}</div>`, swarm.meta.cwd ? `<div class="mono muted mt">${esc(swarm.meta.cwd)}</div>` : ""));
+    const chCards = swarm.channels.map((ch) => {
+      const subs = live.filter((m) => (m.channels || ["main"]).includes(ch.name));
+      const latest = [...swarm.posts].reverse().find((p) => (p.channel || "main") === ch.name);
+      const subBtns = subs.length ? subs.map((m) => `<button class="btn btn-xs" type="button" data-inspect="${esc(m.name)}"><span class="dot d-${esc(m.state)}"></span>@${esc(m.name)}</button>`).join("") : `<span class="muted">No active workers</span>`;
+      const body = `${ch.topic ? `<div class="muted">${esc(ch.topic)}</div>` : ""}<div class="row mt">${subBtns}</div>${latest ? `<div class="muted trunc mt">#${esc(latest.seq)} @${esc(latest.agent)}: ${esc(latest.text)}</div>` : ""}`;
+      return cardBox(`<button class="btn-link" type="button" data-jump-channel="${esc(ch.name)}">#${esc(ch.name)}</button>`, `<div class="row">${ch.archived ? badge("archived") : ""}${badge(`${ch.postCount || 0} posts`)}</div>`, body);
+    }).join("");
+    parts.push(`<div class="section-label">Channels &amp; Workstreams</div><div class="thread-grid">${chCards}</div>`);
+  }
+  return `<div class="stack">${parts.join("")}</div>`;
+}
+
+function renderBoard(swarm) {
+  const pills = [
+    `<button class="pill ${state.selectedChannel === "*" ? "active" : ""}" type="button" data-channel="*">* All (${swarm.posts.length})</button>`,
+    ...swarm.channels.map((ch) => `<button class="pill ${state.selectedChannel === ch.name ? "active" : ""}" type="button" data-channel="${esc(ch.name)}">#${esc(ch.name)} (${esc(ch.postCount || 0)})${ch.archived ? ` ${badge("archived")}` : ""}</button>`),
+  ].join("");
+  const posts = state.selectedChannel === "*" ? swarm.posts : swarm.posts.filter((p) => (p.channel || "main") === state.selectedChannel);
+  const feed = posts.length ? posts.map((p) => {
+    const text = String(p.text || ""), isLong = text.length > 360 || text.split("\n").length > 6, expanded = state.expandedPosts.has(p.seq);
+    const agent = swarm.memberByName.has(p.agent) && p.agent !== "coordinator" ? workerLink(p.agent) : `<strong>@${esc(p.agent)}</strong>`;
+    const kindTag = p.kind && p.kind !== "post" ? badge(p.kind, p.kind === "stall" ? "b-warn" : "b-info") : "";
+    const head = `<span class="mono">#${esc(p.seq)}</span>${agent}${badge(`#${p.channel || "main"}`)}${kindTag}${p.autoPosted ? badge("auto") : ""}<span class="muted">${esc(fmtTime(p.ts))}</span>`;
+    const toggle = isLong ? `<button class="btn btn-xs mt" type="button" data-expand-post="${esc(p.seq)}">${expanded ? "Collapse" : "Expand"}</button>` : "";
+    return `<article class="post ${p.kind === "stall" ? "is-stall" : p.kind === "brief" ? "is-brief" : ""}"><div class="post-head">${head}</div><div class="post-body">${formatPostText(isLong && !expanded ? `${text.slice(0, 360)}…` : text)}</div>${toggle}</article>`;
+  }).join("") : emptyBox(`No posts in ${esc(state.selectedChannel === "*" ? "this swarm" : `#${state.selectedChannel}`)}`);
+  return `<div class="pill-bar">${pills}</div><div class="stack">${feed}</div>`;
+}
+
+function renderModelSelect(m) {
+  const cur = m.model || "";
+  const opts = [`<option value=""${cur === "" ? " selected" : ""}>${esc(m.resolvedModel ? `default (${m.resolvedModel})` : "default")}</option>`];
+  const seen = new Set(state.models.map((mod) => (opts.push(`<option value="${esc(mod.id)}"${cur === mod.id ? " selected" : ""}>${esc(mod.label)}</option>`), mod.id)));
+  if (cur && !seen.has(cur)) opts.push(`<option value="${esc(cur)}" selected>${esc(cur)}</option>`);
+  return `<select class="ctrl-select inline-select" data-model-swap="${esc(m.name)}" aria-label="Model for ${esc(m.name)}"${state.busyAction ? " disabled" : ""}>${opts.join("")}</select>`;
+}
+
+function renderMembers(swarm) {
+  const rows = swarm.members.map((m) => {
+    const isCoord = m.name === "coordinator" || m.role === "coordinator", live = !m.killed && m.state !== "killed";
+    const canSwap = !isCoord && live && (m.state === "waiting" || m.state === "stopped");
+    const modelCell = canSwap ? `<div class="row">${renderModelSelect(m)}${m.effort ? badge(m.effort) : ""}</div>` : `<span class="mono">${esc(m.resolvedModel || m.model || "default")}</span>${m.effort ? ` ${badge(m.effort)}` : ""}`;
+    const ws = m.workspace?.mode === "worktree" ? `<span class="mono" title="${esc(m.workspace.worktreeRoot || "")}">${esc(m.workspace.branch || "worktree")}</span>` : `<span class="muted">inherit</span>`;
+    const act = m.lastError?.message || m.lastActivity || "", sub = m.forkParent ? `<div class="muted">fork of @${esc(m.forkParent)}</div>` : m.label ? `<div class="muted">${esc(m.label)}</div>` : "";
+    const cursor = `r#${esc(m.read_seq || 0)} / p#${esc(m.last_post_seq || 0)}<span class="muted">${esc(m.parked_on?.mode ? ` · ${m.parked_on.mode}` : "")}</span>`;
+    return `<tr class="${!live ? "is-killed" : ""} ${state.inspector.worker === m.name ? "is-selected" : ""}"><td><div class="row"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span>${isCoord ? "<strong>@coordinator</strong>" : workerLink(m.name)}</div>${sub}</td><td>${stateBadge(m)}</td><td>${modelCell}</td><td><div class="row">${(m.channels || ["main"]).map((c) => badge(`#${c}`)).join("")}</div></td><td>${ws}</td><td class="mono">${cursor}</td><td style="max-width:230px"><div class="trunc ${m.lastError ? "stat-del" : "muted"}" title="${esc(act)}">${esc(act || "-")}</div></td><td><div class="row">${isCoord ? "" : workerActionBtns(m, live, true)}</div></td></tr>`;
+  }).join("");
+  const ths = ["Member", "State", "Model / Effort", "Channels", "Workspace", "Cursor", "Activity", "Actions"].map((h) => `<th>${h}</th>`).join("");
+  return `<div class="table-wrap"><table class="cursor-table"><thead><tr>${ths}</tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function renderTranscriptItem(entry) {
+  const item = entry?.item || entry || {};
+  const type = item.type || entry?.type || entry?.kind || "system";
+  const ts = entry?.ts ? `<span class="muted">${esc(fmtTime(entry.ts))}</span>` : "";
+  const row = (tag, cls, head, body = "", foldLabel = "", foldText = "") =>
+    `<div class="tl-row"><span class="tl-tag ${cls}">${esc(tag)}</span><div class="grow"><div class="row">${head}</div>${body}${foldText ? `<details class="fold"><summary>${esc(foldLabel)}</summary><pre>${esc(foldText)}</pre></details>` : ""}</div></div>`;
+  if (type === "commandExecution" || type === "command") {
+    const exit = item.exitCode != null ? `exit ${item.exitCode}` : item.status || "";
+    return row("cmd", "b-info", `<span class="mono">${esc(item.command || item.label || "")}</span>${exit ? badge(exit) : ""}${ts}`, "", "Output", item.aggregatedOutput || item.output || "");
+  }
+  if (type === "fileChange" || type === "file") {
+    const changes = Array.isArray(item.changes) ? item.changes : [];
+    const summary = changes.map((c) => `${c.kind || "edit"} ${c.path || ""}`).join(", ") || item.path || "File changes";
+    return row("file", "b-warn", `<span class="mono">${esc(summary)}</span>${ts}`, "", "Diff", changes.map((c) => c.diff).filter(Boolean).join("\n\n"));
+  }
+  if (type === "dynamicToolCall" || type === "tool") {
+    const out = item.contentItems?.map((c) => c.text).filter(Boolean).join("\n") || item.result || "";
+    const payload = [item.arguments ? JSON.stringify(item.arguments) : "", out].filter(Boolean).join("\n---\n");
+    return row("tool", "b-ok", `<span class="mono">${esc(item.tool || item.name || "tool")}</span>${badge(item.status || (item.success === false ? "failed" : "ok"), item.success === false ? "b-err" : "b-muted")}${ts}`, "", "Payload", payload);
+  }
+  if (type === "error" || type === "retry") {
+    return row(type, type === "error" ? "b-err" : "b-warn", `<strong>${esc(item.code || type)}</strong>${ts}`, `<div class="muted">${esc(item.message || item.error?.message || item.detail || "")}</div>`);
+  }
+  const text = item.text || item.detail || item.message || (Array.isArray(item.summary) ? item.summary.join(" ") : "");
+  return row(type === "agentMessage" ? "msg" : type, "b-muted", ts, `<div class="post-body">${esc(text.length > 320 ? `${text.slice(0, 320)}…` : text)}</div>`);
+}
+
+function renderGitTab(g) {
+  if (!g?.isGit) return emptyBox("", "No Git worktree changes available for this worker.");
+  const c = g.counts || {}, files = Array.isArray(g.files) ? g.files : [];
+  const ahead = g.commitsAhead === true ? "<span>ahead of base</span>" : g.commitsAhead ? `<span>+${esc(g.commitsAhead)} commits</span>` : "";
+  const meta = `<div class="row muted mt"><span>base <code class="mono">${esc(String(g.baseCommit || "-").slice(0, 8))}</code></span><span>head <code class="mono">${esc(String(g.headCommit || "-").slice(0, 8))}</code></span>${ahead}</div>`;
+  const counts = `<div class="row mt"><span class="stat-add">+${esc(c.insertions || 0)}</span><span class="stat-del">-${esc(c.deletions || 0)}</span>${badge(`${c.totalFiles ?? files.length} files`)}${c.untracked ? badge(`${c.untracked} untracked`) : ""}${c.conflicted ? badge(`${c.conflicted} conflicted`, "b-err") : ""}</div>`;
+  const summary = cardBox(`<strong class="mono">${esc(g.branch || (g.detached ? "detached" : "-"))}</strong>`, badge(g.dirty ? "dirty" : "clean", g.dirty ? "b-warn" : "b-ok"), meta + counts);
+  const fileRows = files.length
+    ? files.map((f) => {
+        const fp = typeof f === "string" ? f : f.oldPath ? `${f.oldPath} → ${f.path}` : f.path || "";
+        const st = typeof f === "string" ? "M" : f.status || f.xy || f.code || (f.untracked ? "?" : "M");
+        const ins = f?.insertions ?? f?.added, del = f?.deletions ?? f?.removed;
+        return `<div class="git-file">${badge(st)}<span class="mono trunc grow" title="${esc(fp)}">${esc(fp)}</span>${ins != null ? `<span class="stat-add">+${esc(ins)}</span>` : ""}${del != null ? `<span class="stat-del">-${esc(del)}</span>` : ""}</div>`;
+      }).join("")
+    : `<div class="muted">No modified files.</div>`;
+  return `<div class="stack">${summary}${fileRows}</div>`;
+}
+
+function renderDrawer(swarm) {
+  const ins = state.inspector, m = swarm?.memberByName.get(ins.worker);
+  if (!swarm || !m) return "";
+  const detail = ins.detail?.member?.name === m.name ? ins.detail : null;
+  const live = !m.killed && m.state !== "killed", tokens = m.usage?.totalTokens || 0;
+  let body = "";
+  if (ins.error) body = `<div class="banner danger"><div class="banner-title">Failed to load worker detail</div><div>${esc(ins.error)}</div></div>`;
+  else if (!detail && ins.loading) body = emptyBox("", `Loading @${esc(m.name)}…`);
+  else if (ins.tab === "output") {
+    const lastMsg = [...(detail?.transcript || [])].reverse().find((e) => (e?.item?.type || e?.type) === "agentMessage");
+    const text = detail?.liveText || lastMsg?.item?.text || lastMsg?.text || "";
+    const hdr = `<div class="row between" style="margin-bottom:8px"><div class="row"><span class="section-label">Latest Output</span>${m.state === "working" && detail?.liveText ? badge("LIVE", "b-info") : ""}</div><button id="btn-toggle-raw" class="btn btn-xs" type="button">${ins.raw ? "Markdown" : "Raw"}</button></div>`;
+    body = hdr + (ins.raw ? `<pre class="raw-box">${esc(text || "No output yet.")}</pre>` : `<div class="md-box">${renderMarkdown(text)}</div>`);
+  } else if (ins.tab === "activity") {
+    const items = detail?.transcript || [];
+    body = items.length ? `<div class="stack">${items.map(renderTranscriptItem).join("")}</div>` : emptyBox("", "No activity recorded yet.");
+  } else body = renderGitTab(detail?.git);
+  const headTop = `<div class="row"><strong>@${esc(m.name)}</strong>${stateBadge(m)}</div><div class="row">${workerActionBtns(m, live)}<button id="btn-close-drawer" class="btn btn-xs" type="button" aria-label="Close inspector">✕</button></div>`;
+  const headSub = `<span class="mono">${esc(m.resolvedModel || m.model || "default")}${m.effort ? `/${esc(m.effort)}` : ""}</span><span>${esc(m.sandbox || "read-only")}</span><span>${esc(m.turns || 0)} turns</span>${tokens ? `<span>${esc(fmtNum(tokens))} tok</span>` : ""}`;
+  const tabBtns = [["output", "Output"], ["activity", "Activity"], ["git", "Git"]].map(([id, label]) => `<button class="tab-btn ${ins.tab === id ? "active" : ""}" type="button" data-inspect-tab-btn="${id}">${label}</button>`).join("");
+  return `<div class="drawer-head"><div class="row between">${headTop}</div><div class="row muted mt">${headSub}</div></div><div class="drawer-tabs">${tabBtns}</div><div id="drawer-body" class="drawer-body">${body}</div>`;
+}
+
+function syncComposer() {
+  const bar = $("composer-bar"), select = $("composer-channel"), input = $("composer-input"), btn = $("composer-send");
+  if (!bar || !select || !input || !btn) return;
+  const visible = Boolean(state.swarm && state.activeTab === "board");
+  bar.classList.toggle("hidden", !visible);
+  if (!visible) return;
+  const writable = state.swarm.channels.filter((c) => !c.archived);
+  const sig = writable.map((c) => c.name).join(",");
+  if (select.dataset.sig !== sig) {
+    select.dataset.sig = sig;
+    if (!writable.some((c) => c.name === state.composerChannel)) state.composerChannel = writable[0]?.name || "main";
+    select.innerHTML = writable.map((c) => `<option value="${esc(c.name)}">#${esc(c.name)}</option>`).join("");
+  }
+  if (writable.some((c) => c.name === state.composerChannel)) select.value = state.composerChannel;
+  select.disabled = input.disabled = btn.disabled = state.busyAction || !state.connected || !state.canCallServer;
+}
+
+function render({ silent = false } = {}) {
+  const topSlot = $("topbar-slot"), tabsSlot = $("tabs-slot"), contentSlot = $("content-slot"), drawerSlot = $("drawer-slot");
+  if (!topSlot || !tabsSlot || !contentSlot || !drawerSlot) return;
+  const swarm = state.swarm;
+  const topFocused = document.activeElement?.tagName === "SELECT" && topSlot.contains(document.activeElement);
+  if (!(silent && topFocused)) updateSlot(topSlot, state.data ? renderTopbar(state.data) : "");
+  updateSlot(tabsSlot, renderTabs(swarm));
+
+  if (!(silent && document.activeElement?.matches?.("[data-model-swap]"))) {
+    const html = !state.data
+      ? emptyBox(
+          state.error ? "Connection failed" : state.connecting ? "Connecting to Codex Swarm…" : "Loading…",
+          esc(state.error || "Syncing swarm board and roster."),
+          `<button id="btn-retry" class="btn btn-primary" type="button"${state.connecting ? " disabled" : ""}>${state.connecting ? "Connecting…" : "Retry"}</button>`
+        )
+      : !swarm
+        ? emptyBox("No active Codex Swarm", "Spawn workers to monitor threads, board posts, and live activity.", `<button id="btn-empty-refresh" class="btn btn-primary" type="button">Refresh</button>`)
+        : state.activeTab === "board" ? renderBoard(swarm) : state.activeTab === "members" ? renderMembers(swarm) : renderOverview(swarm);
+    updateSlot(contentSlot, html, true);
+  }
+
+  const showDrawer = Boolean(swarm && state.inspector.worker && swarm.memberByName.has(state.inspector.worker));
+  drawerSlot.classList.toggle("hidden", !showDrawer);
+  if (showDrawer) {
+    const prevY = $("drawer-body")?.scrollTop || 0;
+    if (updateSlot(drawerSlot, renderDrawer(swarm)) && $("drawer-body")) $("drawer-body").scrollTop = prevY;
+  }
+  syncComposer();
+  updateCountdowns();
+}
+
+const shell = $("app-shell");
+shell.addEventListener("change", (e) => {
+  const el = e.target;
+  if (el.id === "swarm-select") { state.selectedSwarmId = el.value || null; void refreshState(); }
+  else if (el.id === "tier-select") changeQuotaTier(el.value);
+  else if (el.id === "composer-channel") state.composerChannel = el.value || "main";
+  else if (el.dataset?.modelSwap) runWorkerAction("model", el.dataset.modelSwap, { model: el.value || null });
+});
+
+shell.addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn || btn.disabled) return;
+  const d = btn.dataset;
+  if (["btn-refresh", "btn-retry", "btn-empty-refresh"].includes(btn.id)) return void refreshState();
+  if (btn.id === "btn-live") { state.autoRefresh = !state.autoRefresh; render(); return schedulePoll(); }
+  if (btn.id === "btn-close-drawer") { state.inspector.worker = null; return render(); }
+  if (btn.id === "btn-toggle-raw") { state.inspector.raw = !state.inspector.raw; return render(); }
+  if (btn.id === "composer-send") return postComposerMessage();
+  if (d.tab) state.activeTab = d.tab;
+  else if (d.channel) {
+    state.selectedChannel = d.channel;
+    const ch = state.swarm?.channels.find((c) => c.name === d.channel && !c.archived);
+    if (ch) state.composerChannel = ch.name;
+  } else if (d.jumpChannel) { state.activeTab = "board"; state.selectedChannel = state.composerChannel = d.jumpChannel; }
+  else if (d.expandPost) { const s = Number(d.expandPost); state.expandedPosts.has(s) ? state.expandedPosts.delete(s) : state.expandedPosts.add(s); }
+  else if (d.inspect) return openInspector(d.inspect, d.inspectTab || "output");
+  else if (d.inspectTabBtn) state.inspector.tab = d.inspectTabBtn;
+  else if (d.interrupt) return runWorkerAction("interrupt", d.interrupt);
+  else if (d.kill) return runWorkerAction("kill", d.kill);
+  else return;
+  render();
+});
+
+$("composer-input")?.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); postComposerMessage(); } });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && state.inspector.worker) { state.inspector.worker = null; render(); } });
 document.addEventListener("visibilitychange", () => {
-  clearTimeout(pollTimer);
+  clearTimeout(timers.poll);
   updateCountdowns();
   if (!document.hidden && state.autoRefresh && state.connected && state.canCallServer) void refreshState({ silent: true });
 });
 
-function canResumeWorker(w) {
-  if (!w || (state.selectedTurn && state.selectedTurn !== w.turnCount)) return false;
-  if (w.canResume === false || workerStatus(w) === "cancelling") return false;
-  // Only legacy snapshots lack an explicit decision.
-  return w.canResume === true || (w.canResume == null && w.status === "waiting" && Boolean(w.threadId));
-}
-
-async function submitComposer() {
-  const inp = document.getElementById("composer-input");
-  if (!inp || state.busyAction) return;
-  const text = inp.value.trim();
-  if (!text) return;
-
-  const swarmId = state.data?.currentSwarm?.meta?.swarmId;
-  if (!swarmId || (state.selectedSwarmId && state.selectedSwarmId !== swarmId)) {
-    showToast("当前视图正在切换 Swarm，请稍后重试");
-    return;
-  }
-  // Recheck the current snapshot even for a queued Enter/click from the previous render.
-  if (state.topView !== "swarm" || !state.canCallServer) return;
-  if (state.viewMode !== "board") {
-    const worker = state.data.currentSwarm.workers?.find(w => w.name === state.selectedWorker);
-    if (state.viewMode !== "worker" || !canResumeWorker(worker)) {
-      updateComposer();
-      return;
-    }
-  }
-
-  state.busyAction = true;
-  updateComposer();
-  try {
-    if (state.viewMode === "board") {
-      await callAppTool("app_post_board", { swarmId, to: "all", kind: "note", body: text });
-      inp.value = "";
-      showToast("已发布到共享消息板");
-    } else if (state.selectedWorker) {
-      const modelSel = document.getElementById("composer-model");
-      const chosenModel = modelSel ? modelSel.value.trim() : state.selectedComposerModel;
-      await callAppTool("app_send_worker", {
-        swarmId,
-        name: state.selectedWorker,
-        message: text,
-        ...(chosenModel ? { model: chosenModel } : {}),
-      });
-      inp.value = "";
-      state.selectedTurn = null;
-      showToast(
-        chosenModel
-          ? `已向 @${state.selectedWorker} 发送追问（模型: ${chosenModel}）`
-          : `已向 @${state.selectedWorker} 发送追问（Codex resume 运行中）`
-      );
-    }
-    await refreshState({ silent: true });
-  } catch (err) {
-    showToast(`发送失败: ${err.message}`);
-  } finally {
-    state.busyAction = false;
-    updateComposer();
-  }
-}
-
-async function handleKillWorker(workerName, all = false) {
-  const swarmId = state.data?.currentSwarm?.meta?.swarmId;
-  if (!swarmId || state.busyAction) return;
-  if (state.selectedSwarmId && state.selectedSwarmId !== swarmId) {
-    showToast("当前视图正在切换 Swarm，已阻止误操作");
-    return;
-  }
-
-  if (all && Date.now() > state.confirmKillAllUntil) {
-    state.confirmKillAllUntil = Date.now() + 4500;
-    render();
-    showToast("再次点击「确认停止运行中」执行（仅停止运行中 worker，保留已完成结果）");
-    setTimeout(() => {
-      if (Date.now() >= state.confirmKillAllUntil) render();
-    }, 4600);
-    return;
-  }
-
-  state.confirmKillAllUntil = 0;
-  state.busyAction = true;
+async function boot() {
+  if (state.connecting) return;
+  Object.assign(state, { connecting: true, error: null });
   render();
-  try {
-    const res = await callAppTool("app_kill_worker", all ? { swarmId, all: true } : { swarmId, name: workerName });
-    const outcomes = [
-      ["已停止", res?.killed],
-      ["正在停止中", res?.cancelling],
-      ["进程校验未通过", res?.skippedUnverified],
-    ].filter(([, names]) => names?.length).map(([label, names]) =>
-      `${label} ${names.length === 1 ? `@${names[0]}` : `${names.length} 个 worker`}`
-    );
-    showToast(outcomes.join(" · ") || (all ? "没有可停止的运行中 worker" : `未确认 @${workerName} 的停止结果`));
-    await refreshState({ silent: true });
-  } catch (err) {
-    showToast(!all && /unverified PID/i.test(err.message)
-      ? `进程校验未通过 @${workerName}`
-      : `停止失败: ${err.message}`);
-  } finally {
-    state.busyAction = false;
-    render();
-  }
-}
+  const gen = ++seqs.connect;
+  await closeInst(app);
+  app = null;
 
-function gateInfo(item) {
-  const q = item.quality || {};
-  const phase = item.state || q.state || q.status || q.phase || item.status;
-  const action = item.nextAction || q.nextAction;
-  const lastVerify = item.lastVerify ?? q.lastVerify;
-  const verify = item.verifyStatus || lastVerify?.status || q.verifyStatus || q.verify?.status;
-  const verdict = item.lastVerdict ?? q.lastVerdict;
-  return {
-    phase, verify, action,
-    previousVerification: lastVerify?.turn && lastVerify.turn < (item.turn ?? item.turnCount) ? lastVerify.turn : null,
-    verdict: verdict?.verdict ?? verdict,
-    reviewOf: item.reviewOf || q.reviewOf,
-    reviewerId: item.reviewerId || q.reviewerId,
-    maxRevisions: item.maxRevisions ?? q.maxRevisions,
-    rounds: item.reviewRounds ?? q.reviewRounds ?? 0,
-    limit: item.maxReviewRounds ?? q.maxReviewRounds,
-    verifyRevisions: item.verifyRevisions ?? q.verifyRevisions ?? 0,
-    reviewRevisions: item.reviewRevisions ?? q.reviewRevisions ?? 0,
-    revising: phase === "revising" || action === "verify_revise" || action === "review_revise",
-    failed: ["failed", "exhausted", "blocked"].includes(phase) || ["failed", "timed_out", "spawn_error"].includes(verify),
-  };
-}
-
-function gateBadges(item) {
-  const g = gateInfo(item);
-  const tags = [];
-  const badge = (label, cls = "b-neutral") => tags.push(`<span class="badge ${cls}">${esc(label)}</span>`);
-  if (g.phase === "verifying" || g.verify === "running") badge("verify 验证中", "b-running");
-  else if (g.previousVerification) badge(`T${g.previousVerification} verify · ${g.verify}`, "b-neutral");
-  else if (g.verify === "passed") badge("verify ✓", "b-waiting");
-  else if (g.verify) badge(`verify ${g.failed ? "✕ " : ""}${g.verify}`, g.failed ? "b-failed" : "b-neutral");
-  else if (item.verifyCmd) badge("verify 待验证");
-  if (g.phase === "awaiting_review") badge("待评审", "b-warn");
-  if (g.reviewOf || g.reviewerId || g.rounds || g.verdict || g.phase === "awaiting_review" || item.preset === "judge" || item.preset === "audit") {
-    const rounds = g.limit ? ` ${g.rounds}/${g.limit}` : g.rounds ? ` ${g.rounds} 轮` : "";
-    badge(`Critic${rounds}${g.verdict ? ` · ${g.verdict}` : ""}`, g.verdict === "PASS" ? "b-waiting" : g.verdict === "REVISE" ? "b-warn" : "b-neutral");
-  }
-  if (g.revising) badge(g.action === "verify_revise" ? "验证返工" : "评审返工", "b-warn");
-  if (g.verifyRevisions) badge(`验证返工 ${g.verifyRevisions}${g.maxRevisions != null ? `/${g.maxRevisions}` : ""}`);
-  if (g.reviewRevisions) badge(`评审返工 ${g.reviewRevisions}`);
-  if (g.failed && item.quality?.errorCode && !g.verify) badge(item.quality.errorCode, "b-failed");
-  return tags.join("");
-}
-
-function retryDelay(deadline) {
-  return `剩余 ${Math.max(0, Math.ceil((deadline - Date.now()) / 1000))}s`;
-}
-
-function workerSignals(w) {
-  const conflicts = gitConflictCount(w);
-  const stall = w.stall;
-  const deadline = Date.parse(w.nextRetryAt);
-  const delay = w.retrying && Number.isFinite(deadline)
-    ? ` · <span data-retry-at="${deadline}">${retryDelay(deadline)}</span>` : "";
-  const reason = [w.retryKind, w.retryStrategy, w.lastRetryReason].filter(Boolean).join(" · ");
-  const silence = Number.isFinite(stall?.silenceSec) ? ` · 静默 ${stall.silenceSec >= 60 ? `${Math.floor(stall.silenceSec / 60)}m` : `${stall.silenceSec}s`}` : "";
-  return `<span class="worker-config">${esc(w.model || "默认模型")} · ${esc(w.reasoningEffort || "默认深度")} · ${esc(w.preset || "default")}${w.qualityProfile ? ` · ${esc(w.qualityProfile)}` : ""}</span>
-    ${conflicts > 0 ? `<span class="badge b-failed">Git 冲突 ${esc(conflicts)}</span>` : ""}
-    ${w.retrying || w.retryCount > 0 ? `<span class="badge ${w.retrying ? "b-warn" : "b-neutral"}" title="${esc(reason)}">↻ ${w.retrying ? "重试" : "已重试"} ${esc(w.retryCount || 0)}${w.retryMax != null ? `/${esc(w.retryMax)}` : ""}${delay}</span>` : ""}
-    ${w.retrying && reason ? `<span class="retry-reason" title="${esc(reason)}">${esc(reason)}</span>` : ""}
-    ${hasStall(w) ? `<span class="badge ${stall.level === "critical" ? "b-failed" : "b-warn"}" title="${esc(stall.reason)}">⚠ ${stall.level === "critical" ? "疑似停滞" : "长时间无进展"}${esc(silence)}</span>` : ""}
-    ${gateBadges(w)}`;
-}
-
-function hasStall(w) {
-  return ["critical", "warning"].includes(w.stall?.level);
-}
-
-function gitConflictCount(w) {
-  const counts = w.gitSummary?.counts;
-  return counts?.conflicted ?? counts?.unmerged ?? 0;
-}
-
-function issuePriority(w) {
-  if (["failed", "blocked"].includes(w.status) || gitConflictCount(w) > 0) return 1;
-  if (hasStall(w)) return w.stall.level === "critical" ? 2 : 3;
-  if (w.retrying) return 4;
-  const g = gateInfo(w);
-  if (g.failed || g.revising || g.verdict === "REVISE") return 5;
-  if (["awaiting_review", "queued"].includes(g.phase)) return 6;
-  return 0;
-}
-
-function workerList(workers, filter) {
-  const attention = workers.filter(issuePriority);
-  const visible = filter === "all" ? workers : attention;
-  const rows = state.issuesFirst ? [...visible].sort((a, b) => (issuePriority(a) || 99) - (issuePriority(b) || 99)) : visible;
-  const controls = `<div class="list-controls">
-    <div class="seg">${[["all", "全部", workers.length], ["attention", "需关注", attention.length]].map(([id, label, count]) =>
-      `<button class="seg-btn ${filter === id ? "active" : ""}" type="button" data-filter="${id}" aria-pressed="${filter === id}">${label} ${count}</button>`).join("")}</div>
-    <button class="btn btn-xs" type="button" data-sort-issues aria-pressed="${state.issuesFirst}">${state.issuesFirst ? "✓ " : ""}异常优先</button></div>`;
-  return { rows, controls };
-}
-
-function fleetKpis(data) {
-  const stats = data.fleetStats || {};
-  const fleet = data.fleet || [];
-  const metrics = [
-    ["重试中", stats.retrying ?? fleet.filter(w => w.retrying).length, "warn"],
-    ["排队中", stats.queued ?? data.queue?.length, "warn"],
-    ["疑似停滞", stats.stalled ?? (fleet.some(w => w.stall) ? fleet.filter(hasStall).length : null), "danger"],
-    ["验证中", stats.verifying], ["待评审", stats.awaitingReview],
-  ];
-  return `<div class="fleet-metrics" aria-label="全局状态">${metrics.map(([label, value, tone]) =>
-    `<span class="kpi-item">${label} <span class="kpi-num ${value > 0 && tone ? tone : ""}">${esc(value ?? "–")}</span></span>`).join("")}</div>`;
-}
-
-function renderTierSelect(data) {
-  if (!Array.isArray(data.quotaTiers) || !data.quotaTiers.length) return "";
-  const title = data.quotaTier?.source === "env"
-    ? "当前由环境变量 CODEX_SWARM_TIER 锁定，修改将写入 settings.json，移除环境变量后生效"
-    : "切换全局额度档位，实际并发上限以旁边的并发数为准";
-  const selected = state.pendingTier ?? data.quotaTier?.id;
-  const disabled = state.pendingTier || !state.connected || !state.canCallServer;
-  return `<select id="tier-select" class="swarm-select" aria-label="全局额度档位" title="${title}" ${disabled ? "disabled" : ""}>
-    ${data.quotaTiers.map(({ id, shortLabel }) =>
-      `<option value="${esc(id)}"${id === selected ? " selected" : ""}>${esc(shortLabel)}</option>`).join("")}
-  </select>`;
-}
-
-async function changeQuotaTier(tier) {
-  if (state.pendingTier || !state.connected || !state.canCallServer) return;
-  const choice = state.data?.quotaTiers?.find(t => t.id === tier);
-  if (!choice) return;
-  state.pendingTier = tier;
-  render();
-  try {
-    const result = await callAppTool("app_set_tier", { tier });
-    // Keep the effective settings even if the following snapshot fails.
-    if (result?.quotaTier) state.data.quotaTier = result.quotaTier;
-    if (result?.maxConcurrent != null) state.data.maxConcurrent = result.maxConcurrent;
-    showToast(state.data.quotaTier?.source === "env"
-      ? `已保存 ${choice.shortLabel}，移除 CODEX_SWARM_TIER 后生效`
-      : `额度档位已切换至 ${choice.shortLabel}`);
-  } catch (err) {
-    showToast(`切换额度档位失败：${err.message}`);
-    return;
-  } finally {
-    state.pendingTier = null;
-    render();
-  }
-  await refreshState({ silent: true });
-}
-
-function renderTopbar(data) {
-  const running = data.fleetStats?.occupied ?? data.globalRunningCount ?? data.fleet?.length ?? 0;
-  const maxCap = data.maxConcurrent ?? data.quotaTier?.maxConcurrent ?? 24;
-  const fillCls = running >= maxCap ? "full" : running >= Math.ceil(maxCap * 0.7) ? "warn" : "";
-  const swarms = data?.swarms || [];
-
-  const options = swarms.length
-    ? swarms
-        .map((s) => {
-          const sel = s.swarmId === state.selectedSwarmId ? "selected" : "";
-          const badge = s.runningCount > 0 ? ` [${s.runningCount}运行/${s.workerCount}人]` : ` [${s.workerCount}人]`;
-          return `<option value="${esc(s.swarmId)}" ${sel}>${esc(s.title)}${esc(badge)}</option>`;
-        })
-        .join("")
-    : `<option value="">暂无 Swarm 记录</option>`;
-
-  const curRunning = (data?.currentSwarm?.workers || []).filter((w) => isRunningStatus(workerStatus(w))).length;
-  const confirming = Date.now() <= state.confirmKillAllUntil;
-
-  return `
-    <div class="topbar">
-      <div class="brand">
-        <span class="brand-dot ${running > 0 ? "active" : ""}"></span>
-        <span>Codex Swarm</span>
-      </div>
-      <div class="seg">
-        <button class="seg-btn ${state.topView === "fleet" ? "active" : ""}" type="button" data-top-view="fleet">全局舰队 (${esc(running)})</button>
-        <button class="seg-btn ${state.topView === "swarm" ? "active" : ""}" type="button" data-top-view="swarm">当前蜂群</button>
-      </div>
-      ${state.topView === "swarm" ? `<select class="swarm-select" id="swarm-select" title="切换 Swarm">${options}</select>` : ""}
-      <div class="capacity">
-        ${renderTierSelect(data)}
-        <div class="cap-pill" title="全局并发槽位占用，包含启动和退避">
-          <span>并发 ${esc(running)}/${esc(maxCap)}</span>
-          <progress class="cap-bar ${fillCls}" value="${esc(running)}" max="${esc(maxCap)}" aria-label="并发槽位占用"></progress>
-        </div>
-      </div>
-      ${fleetKpis(data)}
-      <div class="spacer"></div>
-      <button class="btn btn-xs" id="btn-live" type="button" title="自动轮询刷新">
-        ${state.autoRefresh ? (activeFleet(data) ? "● 2.5s" : "● 自动") : "○ 暂停"}
-      </button>
-      <button class="btn btn-xs" id="btn-refresh" type="button">刷新</button>
-      ${
-        state.topView === "swarm" && curRunning > 0 && state.canCallServer
-          ? `<button class="btn btn-xs btn-danger" id="btn-kill-all" type="button" ${state.busyAction ? "disabled" : ""}>${confirming ? `确认停止运行中 (${curRunning})?` : `停止运行中 (${curRunning})`}</button>`
-          : ""
-      }
-    </div>
-  `;
-}
-
-function renderFleetView(data) {
-  const { rows, controls } = workerList(data.fleet || [], state.fleetFilter);
-  const cards = rows.map(f => `
-    <button type="button" class="fleet-row" data-jump-swarm="${esc(f.swarmId)}" data-jump-worker="${esc(f.name)}">
-      <span class="wc-top">
-        <span class="status-dot st-${esc(workerStatus(f))}"></span>
-        <strong class="wc-name">@${esc(f.name)}</strong>
-        ${statusBadge(workerStatus(f))}
-        <span class="spacer"></span>
-        <span class="muted">T${esc(f.turnCount)} · ${esc(fmtDuration(f.startedAt, f.finishedAt))} · ${esc(f.commandCount ?? 0)} cmd</span>
-      </span>
-      <span class="fleet-title">${esc(f.swarmTitle || f.swarmId)}${f.branch ? ` · ${esc(f.branch)}` : ""}</span>
-      <span class="signals">${workerSignals(f)}</span>
-      ${!f.retrying && f.activeCommand ? `<span class="wc-cmd-pill">▸ $ ${esc(f.activeCommand)}</span>` : ""}
-      ${!f.retrying ? `<span class="wc-activity">${esc(fmtAge(f.lastProgressAt || f.lastEventAt))} ${esc(f.latestCommentary || f.latestActivity || "等待输出…")}</span>` : ""}
-    </button>`).join("");
-  const empty = state.fleetFilter === "all" ? "当前全局无运行中的 worker" : "运行中的 worker 暂无异常";
-  const extras = [["排队任务", data.queue, true], ["最近异常", data.recentAlerts, false]].map(([label, items, queued]) => {
-    if (!items?.length) return "";
-    return `<section class="fleet-extra"><strong>${label} · ${items.length}</strong>${items.map(item => {
-      const name = item.workerName || item.name;
-      return `<button type="button" class="fleet-link" data-jump-swarm="${esc(item.swarmId)}"
-        data-jump-worker="${queued ? "" : esc(name)}" data-turn="${esc(item.turn)}">
-        <strong>${esc(name || item.nodeId || item.kind)}</strong> · ${esc(item.swarmTitle || item.swarmId)} · ${esc(item.message || item.reason || item.error || item.pipelineId)}
-      </button>`;
-    }).join("")}</section>`;
-  }).join("");
-  return `<div class="fleet-wrap">
-    <div class="pane-head">${controls}<span class="muted">更新 ${esc(state.lastUpdatedText)}</span></div>
-    <div id="fleet-list"><div class="fleet-grid">${cards || `<div class="empty-sub">${empty}</div>`}</div>${extras}</div>
-  </div>`;
-}
-
-function renderKpiBar(swarm) {
-  if (!swarm) return "";
-  const workers = swarm.workers || [];
-  let running = 0, cancelling = 0, waiting = 0, failed = 0, killed = 0, tokIn = 0, tokOut = 0;
-  for (const w of workers) {
-    if (workerStatus(w) === "cancelling") cancelling++;
-    else if (isRunningStatus(w.status)) running++;
-    else if (w.status === "waiting") waiting++;
-    else if (w.status === "failed") failed++;
-    else if (w.status === "killed") killed++;
-    if (w.usage) {
-      tokIn += w.usage.input_tokens || 0;
-      tokOut += w.usage.output_tokens || 0;
-    }
-  }
-  return `
-    <div class="kpi-bar">
-      <span class="kpi-item">运行 <span class="kpi-num info">${running}</span></span>
-      ${cancelling ? `<span class="kpi-item">停止中 <span class="kpi-num warn">${cancelling}</span></span>` : ""}
-      <span class="kpi-item">待命 <span class="kpi-num success">${waiting}</span></span>
-      ${failed ? `<span class="kpi-item">失败 <span class="kpi-num danger">${failed}</span></span>` : ""}
-      ${killed ? `<span class="kpi-item">已停 <span class="kpi-num">${killed}</span></span>` : ""}
-      <span class="kpi-item">产物 <span class="kpi-num">${swarm.artifacts?.length || 0}</span></span>
-      ${swarm.pipelines?.length ? `<span class="kpi-item">DAG <span class="kpi-num">${swarm.pipelines.length}</span></span>` : ""}
-      <span class="kpi-item">Token <span class="kpi-num">${fmtNum(tokIn)} / ${fmtNum(tokOut)}</span></span>
-      <span class="spacer"></span>
-      <span class="cwd-chip" title="${esc(swarm.meta.cwd)}">${esc(swarm.meta.cwd)}</span>
-      ${state.lastUpdatedText ? `<span class="muted">${esc(state.lastUpdatedText)}</span>` : ""}
-    </div>
-  `;
-}
-
-function renderWorktreeAlert(overview) {
-  if (!(overview?.overlapPathCount > 0 || overview?.unmergedPathCount > 0)) {
-    return overview?.incomplete === true
-      ? `<div class="worktree-alert">部分工作区快照不完整，无法排除路径重叠。</div>`
-      : "";
-  }
-  const row = (kind, path, names) => `<div class="worktree-path"><strong>${kind}</strong> <code>${esc(path)}</code>
-    <div class="signals">${names.filter(Boolean).map(name => `<button type="button" class="btn btn-xs" data-open-worker="${esc(name)}">@${esc(name)}</button>`).join("")}</div></div>`;
-  return `<section class="worktree-alert ${overview.unmergedPathCount > 0 ? "conflict" : ""}">
-    <strong>⚠ Worktree · 重叠 ${esc(overview.overlapPathCount ?? 0)} · 未合并 ${esc(overview.unmergedPathCount ?? 0)}</strong>
-    ${overview.incomplete ? `<div>快照不完整，仅显示已知风险</div>` : ""}
-    <div class="risk-list">
-      ${(overview.unmerged || []).map(f => row("Git 冲突", f.path, [f.worker])).join("")}
-      ${(overview.overlaps || []).map(f => row("路径重叠", f.path, f.workers || [])).join("")}
-    </div>
-  </section>`;
-}
-
-function renderRoster(swarm) {
-  const workers = swarm.workers || [];
-  const { rows, controls } = workerList(workers, state.rosterFilter);
-  const navCards = `<nav class="roster-nav" aria-label="蜂群视图">${[
-    ["board", "消息板", swarm.board?.length], ["artifacts", "产物", swarm.artifacts?.length], ["pipelines", "DAG", swarm.pipelines?.length],
-  ].map(([mode, label, count]) => `<button class="btn btn-xs ${state.viewMode === mode ? "btn-primary" : ""}" type="button" data-view-mode="${mode}">${label} ${count || 0}</button>`).join("")}</nav>`;
-  const workerCards = rows
-    .map((w) => {
-      const sel = state.viewMode === "worker" && state.selectedWorker === w.name ? "selected" : "";
-      const dur = fmtDuration(w.startedAt, w.finishedAt);
-      const age = fmtAge(w.lastProgressAt || w.lastEventAt);
-      const tok = w.usage ? `${fmtNum(w.usage.input_tokens || 0)}/${fmtNum(w.usage.output_tokens || 0)}` : "";
-      const status = workerStatus(w);
-      const running = isRunningStatus(status);
-      const preview = running
-        ? w.latestCommentary || w.latestActivity || "等待输出…"
-        : w.latestActivity || w.error || "无摘要";
-
-      return `
-        <div class="worker-card ${sel}" data-worker="${esc(w.name)}">
-          <div class="wc-top">
-            <span class="status-dot st-${esc(status)}"></span>
-            <button type="button" class="wc-name" title="@${esc(w.name)}">@${esc(w.name)}</button>
-            ${statusBadge(status)}
-            ${w.mode === "review" ? `<span class="badge b-warn">review</span>` : ""}
-            ${w.worktree ? `<span class="badge b-neutral">worktree</span>` : ""}
-            <span class="spacer"></span>
-            ${
-              running && state.canCallServer
-                ? `<button class="btn btn-xs btn-danger" type="button" data-kill-worker="${esc(w.name)}" title="停止该 worker">停</button>`
-                : ""
-            }
-          </div>
-          <div class="signals">${workerSignals(w)}</div>
-          <div class="wc-meta">
-            <span>T${esc(w.turnCount || 1)}</span>
-            <span>${esc(dur)}</span>
-            ${age ? `<span>${esc(age)}</span>` : ""}
-            ${w.commandCount ? `<span>${esc(w.commandCount)} cmd</span>` : ""}
-            ${w.gitSummary?.counts?.totalFiles ? `<span>${esc(w.gitSummary.counts.totalFiles)} Δfile</span>` : ""}
-            ${w.reportBytes ? `<span>${esc(fmtBytes(w.reportBytes))}</span>` : ""}
-            ${tok ? `<span>tok ${esc(tok)}</span>` : ""}
-          </div>
-          ${running && !w.retrying && w.activeCommand ? `<div class="wc-cmd-pill" title="${esc(w.activeCommand)}">▸ $ ${esc(w.activeCommand)}</div>` : ""}
-          ${w.retrying ? "" : `<div class="wc-activity">${esc(preview)}</div>`}
-        </div>
-      `;
-    })
-    .join("");
-
-  return `
-    <div class="roster-pane">
-      ${navCards}
-      <div class="pane-head" title="${esc(swarm.meta.goal)}">${controls}</div>
-      <div class="roster-list" id="roster-list">
-        ${renderWorktreeAlert(swarm.worktreeOverview)}
-        ${workerCards || `<div class="empty-sub">${workers.length ? "暂无需关注的 worker" : "当前蜂群还没有派出 worker"}</div>`}
-      </div>
-    </div>
-  `;
-}
-
-function renderBoardDetail(swarm) {
-  const posts = [...(swarm.board || [])].reverse();
-  const rows = posts.length
-    ? posts
-        .map((p) => {
-          const kindCls =
-            p.kind === "error"
-              ? "b-failed"
-              : p.kind === "report" || p.kind === "artifact"
-                ? "b-waiting"
-                : p.kind === "brief"
-                  ? "b-running"
-                  : "b-neutral";
-          const artBtn = p.handoff?.artifactId
-            ? `<button class="btn btn-xs" type="button" data-open-artifact="${esc(p.handoff.artifactId)}">查看完整无损报告 (${esc(fmtBytes(p.handoff.bytes || 0))})</button>`
-            : "";
-          return `
-            <div class="post">
-              <div class="post-head">
-                <strong>#${esc(p.seq)}</strong>
-                <span><strong>@${esc(p.from)}</strong> → <strong>@${esc(p.to)}</strong></span>
-                <span class="badge ${kindCls}">${esc(p.kind)}</span>
-                <span class="spacer"></span>
-                <span class="muted">${esc(fmtTime(p.ts))}</span>
-              </div>
-              <div class="post-body">${esc(p.body)}</div>
-              ${artBtn}
-            </div>
-          `;
-        })
-        .join("")
-    : `<div class="empty"><div class="empty-sub">消息板暂无内容</div></div>`;
-
-  return `
-    <div class="detail-pane">
-      <div class="detail-head">
-        <strong>共享消息板</strong>
-        <span class="badge b-neutral">${esc(swarm.meta.swarmId)}</span>
-        ${swarm.meta.goal ? `<span class="muted">${esc(swarm.meta.goal)}</span>` : ""}
-      </div>
-      <div class="detail-body" id="detail-body">
-        <div class="board-list">${rows}</div>
-      </div>
-    </div>
-  `;
-}
-
-const renderedArtifacts = new WeakMap();
-function renderArtifactsDetail(swarm) {
-  const items = swarm.artifacts || [];
-  const listHtml = items.length
-    ? `<div class="chips artifact-list">${items
-        .map(
-          (a) =>
-            `<button class="btn btn-xs ${state.selectedArtifactId === a.artifactId ? "btn-primary" : ""}" type="button" data-open-artifact="${esc(a.artifactId)}">${esc(a.artifactId)} (${esc(fmtBytes(a.bytes))})</button>`
-        )
-        .join("")}</div>`
-    : state.selectedArtifactId ? "" : `<div class="empty-sub">暂无已发布的报告或产物</div>`;
-
-  let viewerHtml = "";
-  if (state.loadingArtifact && !state.artifactPages) {
-    viewerHtml = `<div class="muted">正在读取无损产物…</div>`;
-  } else if (state.artifactPages && state.artifactPages.swarmId === swarm.meta.swarmId) {
-    const p = state.artifactPages;
-    if (!state.showRawOutput && !renderedArtifacts.has(p)) renderedArtifacts.set(p, renderMarkdown(p.content));
-    viewerHtml = `
-      <div class="section-row">
-        <span class="section-title">${esc(p.artifact?.title || p.artifactId)} · ${esc(fmtBytes(p.totalBytes))} · sha256=${esc((p.sha256 || "").slice(0, 12))}</span>
-        <button class="btn btn-xs" id="btn-toggle-md" type="button">${state.showRawOutput ? "渲染 Markdown" : "查看原文"}</button>
-      </div>
-      ${state.showRawOutput ? `<pre class="code-box">${esc(p.content)}</pre>` : `<div class="md-box">${renderedArtifacts.get(p)}</div>`}
-      ${
-        !p.eof
-          ? `<div class="load-more"><button class="btn btn-primary btn-xs" id="btn-load-more-art" type="button" ${state.loadingArtifact ? "disabled" : ""}>${state.loadingArtifact ? "加载中…" : `加载下一页 (已读 ${fmtBytes(p.nextOffsetBytes)} / ${fmtBytes(p.totalBytes)})`}</button></div>`
-          : ""
-      }
-    `;
-  } else if (items.length > 0) {
-    viewerHtml = `<div class="muted">点击上方任意产物按钮，按 UTF-8 无损分页查看全文。</div>`;
-  }
-
-  return `
-    <div class="detail-pane">
-      <div class="detail-head">
-        <strong>无损产物黑板</strong>
-        <span class="badge b-waiting">${items.length} 份</span>
-        <span class="muted">不可变内容寻址 · SHA-256 校验 · 零截断交接</span>
-      </div>
-      <div class="detail-body" id="detail-body">
-        ${listHtml}
-        ${viewerHtml}
-      </div>
-    </div>
-  `;
-}
-
-// Longest dependency path, preserving the supplied order within each stage.
-function groupDagStages(nodes) {
-  const byId = new Map(nodes.map(n => [n.id, n]));
-  if (byId.size !== nodes.length) throw new Error("节点 ID 重复");
-  const levels = new Map();
-  const visiting = new Set();
-  function level(id) {
-    if (levels.has(id)) return levels.get(id);
-    if (!id || !byId.has(id) || visiting.has(id)) throw new Error("依赖缺失或成环");
-    visiting.add(id);
-    const deps = byId.get(id).dependsOn ?? [];
-    if (!Array.isArray(deps)) throw new Error("依赖格式错误");
-    const index = deps.reduce((max, dep) => Math.max(max, level(dep) + 1), 0);
-    visiting.delete(id);
-    levels.set(id, index);
-    return index;
-  }
-  const stages = [];
-  for (const n of nodes) (stages[level(n.id)] ??= []).push(n);
-  return stages;
-}
-
-function artifactButton(id, label) {
-  return id ? `<button type="button" class="btn btn-xs" data-open-artifact="${esc(id)}">${esc(label)}</button>` : "";
-}
-
-function renderDagNode(n, swarm) {
-  const turn = n.completedTurn ?? n.turn ?? n.candidateTurn;
-  const name = n.workerName;
-  const bound = name && Number.isInteger(turn) && turn > 0;
-  const worker = swarm.workers?.find(w => w.name === name);
-  const deps = Array.isArray(n.dependsOn) ? n.dependsOn : [];
-  const verify = n.lastVerify;
-  // Older pipelines have no explicit report pointer. Resolve only the bound
-  // worker/turn, even after a manual follow-up has replaced the latest report.
-  const expected = `report-${name}-t${turn}`;
-  let report = n.reportArtifactId || (bound && worker?.turnCount === turn && worker.reportArtifactId);
-  if (report && /^report-.*-t\d+$/.test(report) && report !== expected) report = null;
-  if (bound && !report && (n.state === "succeeded" || n.state === "awaiting_review" || swarm.artifacts?.some(a => a.artifactId === expected))) report = expected;
-  return `<article class="dag-node">
-    <div class="wc-top"><strong>${esc(n.id)}</strong><span class="badge ${badgeClassForState(n.state)}">${esc(statusLabel(n.state))}</span></div>
-    <div class="muted">@${esc(name || n.id)}${bound ? ` · T${turn}` : ""}${n.preset ? ` · ${esc(n.preset)}` : ""}</div>
-    ${deps.length ? `<div class="dag-deps">依赖 ${esc(deps.join(", "))}${n.inheritReports === false ? " · 不继承报告" : ""}</div>` : ""}
-    ${n.reviewOf ? `<div>评审 ${esc(n.reviewOf)}</div>` : ""}
-    ${n.queueReason ? `<div class="warn">排队 · ${esc(n.queueReason)}</div>` : ""}
-    <div class="signals">${gateBadges(n)}</div>
-    ${n.errorCode || n.error ? `<div class="danger">${esc(n.errorCode)} ${esc(n.error)}</div>` : ""}
-    <div class="signals dag-links">
-      ${bound && worker ? `<button type="button" class="btn btn-xs" data-open-worker="${esc(name)}" data-turn="${turn}">查看执行</button>
-        <button type="button" class="btn btn-xs" data-open-error="${esc(name)}" data-turn="${turn}">查看报错</button>` : ""}
-      ${artifactButton(report, "查看报告")}
-      ${artifactButton(n.lastCriticArtifactId, "评审意见")}
-      ${artifactButton(verify?.stdoutArtifactId, `验证输出 T${verify?.turn ?? turn}`)}
-      ${artifactButton(verify?.stderrArtifactId, `验证报错 T${verify?.turn ?? turn}`)}
-    </div>
-  </article>`;
-}
-
-function renderPipelinesDetail(swarm) {
-  const pipes = swarm.pipelines || [];
-  const body = pipes.map(p => {
-    const nodes = Array.isArray(p.nodes) ? p.nodes.filter(Boolean) : [];
-    let stages, warning = "";
-    try {
-      stages = groupDagStages(nodes);
-    } catch {
-      stages = [nodes];
-      warning = "依赖图异常，按原始顺序显示节点";
-    }
-    return `<section class="dag-card">
-      <div class="wc-top"><strong>${esc(p.name)}</strong>
-        <span class="badge ${badgeClassForState(p.status)}">${esc(statusLabel(p.status))}</span>
-        <span class="chip">${esc(p.pipelineId)}</span>
-        <span class="muted">完成 ${nodes.filter(n => n.state === "succeeded").length}/${nodes.length} · ${esc(fmtTime(p.updatedAt))}</span>
-      </div>
-      ${warning ? `<div class="warn">⚠ ${warning}</div>` : ""}
-      ${stages.map((stage, index) => `<section class="dag-stage">
-        ${warning ? "" : `<h3 class="section-title">阶段 ${index + 1} · ${stage.length} 个节点</h3>`}
-        <div class="${warning ? "dag-linear" : "dag-grid"}">${stage.map(n => renderDagNode(n, swarm)).join("")}</div>
-      </section>`).join("")}
-    </section>`;
-  }).join("");
-  return `<div class="detail-pane">
-    <div class="detail-head"><strong>DAG 依赖流水线</strong><span class="badge b-neutral">${pipes.length} 条</span></div>
-    <div class="detail-body" id="detail-body">${body || `<div class="empty-sub">当前蜂群暂无 DAG 流水线</div>`}</div>
-  </div>`;
-}
-
-function renderWorkerDetail(swarm) {
-  const w = (swarm.workers || []).find((x) => x.name === state.selectedWorker);
-  if (!w) {
-    return `<div class="detail-pane"><div class="empty"><div class="empty-sub">请在左侧选择一个 Codex worker 查看进度与产出</div></div></div>`;
-  }
-
-  const turnCount = w.turnCount || 1;
-  const activeTurn = state.selectedTurn ?? turnCount;
-  const historical = activeTurn < turnCount;
-  const detail = matchesDetail(state.workerDetail, swarm.meta.swarmId, w.name, activeTurn) ? state.workerDetail : null;
-  const status = workerStatus(w);
-  const stopping = activeTurn === turnCount && status === "cancelling";
-  const running = activeTurn === turnCount && isRunningStatus(status);
-  const gate = gateInfo(w);
-  const resumeBlocked = !historical && !stopping && w.canResume === false;
-  const protectedTurn = resumeBlocked && (w.resumeBlockedReason === "PIPELINE_OWNED" ||
-    gate.phase === "awaiting_review" || gate.phase === "verifying" || gate.verify === "running" ||
-    gate.revising || (running && gate.reviewOf));
-  const live = running && !w.retrying && w.verifyStatus !== "running";
-  const verify = detail?.verify?.turn === activeTurn ? detail.verify : null;
-
-  const turnOpts = Array.from({ length: turnCount }, (_, i) => i + 1)
-    .map((t) => `<option value="${t}" ${t === activeTurn ? "selected" : ""}>Turn ${t}</option>`)
-    .join("");
-
-  let bodyHtml = "";
-  if (!detail && state.loadingDetail) {
-    bodyHtml = `<div class="empty"><div class="empty-sub">正在加载 @${esc(w.name)} 详情…</div></div>`;
-  } else if (state.activeTab === "output") {
-    const parsed = detail?.parsed;
-    const activeCmds = parsed?.activeCommands || [];
-    const liveBanner = live
-      ? `<div class="section-row"><span class="section-title">实时状态</span><span class="muted">最近活动 ${esc(fmtAge(w.lastEventAt))}</span></div>
-         <div class="timeline">
-           ${activeCmds
-             .map(
-               (c) => `<div class="tl-item tl-live"><span class="tl-tag tl-command">运行中</span><div class="tl-content"><div class="tl-label">$ ${esc(c.command)}</div></div></div>`
-             )
-             .join("")}
-           ${
-             parsed?.latestCommentary
-               ? `<div class="tl-item"><span class="tl-tag tl-commentary">进展</span><div class="tl-content"><div class="tl-detail">${esc(parsed.latestCommentary)}</div></div></div>`
-               : activeCmds.length === 0
-                 ? `<div class="tl-item"><span class="tl-tag tl-system">运行中</span><div class="tl-detail">${esc(w.latestActivity || "Codex 正在思考…")}</div></div>`
-                 : ""
-           }
-         </div>`
-      : "";
-
-    const git = detail?.git;
-    const gitHtml =
-      git && git.isGit
-        ? `<div class="git-card">
-             <div class="wc-top">
-               <strong>Git 工作区快照</strong>
-               <span class="badge b-neutral">${esc(git.provider || "shared")}</span>
-               ${git.branch ? `<span class="badge b-warn">${esc(git.branch)}</span>` : ""}
-               ${git.counts ? `<span class="muted">+${esc(git.counts.insertions || 0)} / -${esc(git.counts.deletions || 0)} · ${esc(git.counts.totalFiles || 0)} files</span>` : ""}
-             </div>
-             <div class="git-path muted">${esc(git.actualCwd)}</div>
-             ${
-               git.files?.length
-                 ? `<div class="chips">${git.files
-                     .slice(0, 20)
-                     .map((f) => `<span class="chip">${esc(f.status)} ${esc(f.path)}</span>`)
-                     .join("")}</div>`
-                 : `<div class="muted">${git.statusKnown === false ? "无法确定工作区状态" : "快照未列出文件变更"}</div>`
-             }
-             ${git.filesTruncated || git.files?.length > 20 ? `<div class="muted">仅显示前 ${Math.min(20, git.files?.length || 0)} 个文件</div>` : ""}
-           </div>`
-        : "";
-
-    const inputs = detail?.handoff?.inputs ?? (historical ? [] : detail?.worker?.attachments || []);
-    const inputsHtml = inputs.length
-      ? `<div class="section-row"><span class="section-title">本轮无损输入产物 (${inputs.length})</span></div>
-         <div class="chips">${inputs
-           .map((a) => `<span class="chip">${esc(a.artifactId)} (${esc(fmtBytes(a.bytes || 0))})</span>`)
-           .join("")}</div>`
-      : "";
-
-    const rawText = detail?.last || (historical ? "(本轮无输出)" : running || stopping ? "" : w.latestActivity || w.error || "(无输出)");
-    const artId = detail?.handoff?.artifactId ?? (historical ? null : w.reportArtifactId);
-    const outputSection = rawText
-      ? `<div class="section-row">
-           <span class="section-title">最终产出 (Turn ${activeTurn}${detail?.lastTotalBytes ? ` · ${fmtBytes(detail.lastTotalBytes)}` : ""})${detail?.lastTruncated ? " · 已截断" : ""}</span>
-           <div class="signals">
-             ${detail?.lastTruncated && artId ? `<button class="btn btn-xs btn-primary" type="button" data-open-artifact="${esc(artId)}">分页读全文</button>` : ""}
-             <button class="btn btn-xs" id="btn-toggle-md" type="button">${state.showRawOutput ? "渲染 Markdown" : "查看原文"}</button>
-           </div>
-         </div>
-         ${state.showRawOutput ? `<pre class="code-box">${esc(rawText)}</pre>` : `<div class="md-box">${renderMarkdown(rawText)}</div>`}`
-      : "";
-
-    const recentCmds = (parsed?.commands || []).slice(-6).reverse();
-    const cmdsHtml = recentCmds.length
-      ? `<div class="section-row"><span class="section-title">最近执行命令 (${esc(parsed.totalCommandCount || recentCmds.length)})</span></div>
-         <div class="timeline">${recentCmds
-           .map(
-             (c) => `
-           <div class="tl-item">
-             <span class="tl-tag ${c.exitCode && c.exitCode !== 0 ? "tl-error" : "tl-command"}">${c.exitCode != null ? `exit ${esc(c.exitCode)}` : esc(c.status)}</span>
-             <div class="tl-content">
-               <div class="tl-label">$ ${esc(c.command)}</div>
-               ${c.outputPreview ? `<details class="cmd-out"><summary>查看输出预览</summary><pre>${esc(c.outputPreview)}</pre></details>` : ""}
-             </div>
-           </div>`
-           )
-           .join("")}</div>`
-      : "";
-
-    const verification = verify ? `<div class="git-card">
-      <div class="signals"><strong>本轮验证</strong>${gateBadges({ verifyStatus: verify.status })}
-        ${artifactButton(verify.stdoutArtifactId, "验证输出")}${artifactButton(verify.stderrArtifactId, "验证报错")}
-      </div>${verify.errorPreview ? `<div class="error-note">${esc(verify.errorPreview)}</div>` : ""}
-    </div>` : "";
-    bodyHtml = `${liveBanner}${verification}${gitHtml}${inputsHtml}${outputSection}${cmdsHtml}`;
-  } else if (state.activeTab === "timeline") {
-    const parsed = detail?.parsed;
-    const tl = parsed?.timeline || [];
-    const activeCmds = live ? parsed?.activeCommands || [] : [];
-    const headerRow = `<div class="section-row">
-      <span class="section-title">执行时间线 (${esc(parsed?.eventCount ?? (historical ? 0 : w.eventCount ?? 0))} 条原始事件)</span>
-      <button class="btn btn-xs" id="btn-toggle-raw" type="button">${state.showRawEvents ? "结构化视图" : "原始 JSONL"}</button>
-    </div>`;
-
-    if (state.showRawEvents) {
-      bodyHtml = `${headerRow}<pre class="code-box">${esc(detail?.eventsRaw || "(暂无事件日志)")}</pre>`;
-    } else if (tl.length === 0 && activeCmds.length === 0) {
-      bodyHtml = `${headerRow}<div class="muted">暂无解析到的事件</div>`;
-    } else {
-      const liveItems = activeCmds
-        .map(
-          (c) => `<div class="tl-item tl-live">
-            <span class="tl-tag tl-command">运行中</span>
-            <div class="tl-content"><div class="tl-label">$ ${esc(c.command)}</div></div>
-          </div>`
-        )
-        .join("");
-      const histItems = [...tl]
-        .reverse()
-        .map(
-          (item) => `<div class="tl-item">
-            <span class="tl-tag tl-${esc(item.kind)}">${esc(item.kind)}</span>
-            <div class="tl-content">
-              <div class="tl-label">${esc(item.label)}</div>
-              ${item.detail ? `<div class="tl-detail">${esc(item.detail)}</div>` : ""}
-              ${item.output ? `<details class="cmd-out"><summary>命令输出</summary><pre>${esc(item.output)}</pre></details>` : ""}
-            </div>
-          </div>`
-        )
-        .join("");
-      bodyHtml = `${headerRow}<div class="timeline">${liveItems}${histItems}</div>`;
-    }
-  } else if (state.activeTab === "prompt") {
-    bodyHtml = `<div class="section-row"><span class="section-title">发给 Codex 的 Prompt (Turn ${activeTurn})</span></div><pre class="code-box">${esc(detail?.prompt || "(空)")}</pre>`;
-  } else if (state.activeTab === "stderr") {
-    bodyHtml = `<div class="section-row"><span class="section-title">Stderr 日志 (Turn ${activeTurn})</span></div><pre class="code-box">${esc(detail?.stderr || "(无 stderr 输出)")}</pre>`;
-  }
-
-  const stderrLen = detail?.stderr?.trim()?.length || 0;
-
-  return `
-    <div class="detail-pane">
-      <div class="detail-head">
-        <strong>@${esc(w.name)}</strong>
-        ${historical ? `<span class="badge b-neutral">历史 T${activeTurn} ${esc(detail?.handoff?.outcome ? statusLabel(detail.handoff.outcome) : "")}</span>` : `
-        ${statusBadge(status)}
-        <span class="badge b-neutral">${esc(w.sandbox || "read-only")}</span>
-        ${w.workspace?.branch ? `<span class="badge b-warn">${esc(w.workspace.branch)}</span>` : ""}
-        ${w.threadId ? `<span class="chip" title="Codex Thread ID">${esc(w.threadId.slice(0, 10))}</span>` : ""}
-        ${workerSignals(w)}`}
-        <span class="spacer"></span>
-        ${turnCount > 1 ? `<select class="swarm-select" id="turn-select">${turnOpts}</select>` : ""}
-        ${
-          running && state.canCallServer
-            ? `<button class="btn btn-xs btn-danger" id="btn-kill-selected" type="button" ${state.busyAction ? "disabled" : ""}>停止</button>`
-            : ""
-        }
-      </div>
-      ${protectedTurn ? `<div class="gate-notice" role="status">此 worker 处于活动质量门禁或评审保护中，暂时无法发送追问。</div>` : ""}
-      ${resumeBlocked && !protectedTurn && status === "waiting" ? `<div class="gate-notice" role="status">此 worker 暂时无法续跑，请检查质量门禁、评审状态和工作区。</div>` : ""}
-      ${stopping ? `<div class="gate-notice" role="status">已请求停止，等待确认进程退出。</div>` : ""}
-      <div class="tab-row">
-        <button class="tab ${state.activeTab === "output" ? "active" : ""}" type="button" data-tab="output">产出与进展</button>
-        <button class="tab ${state.activeTab === "timeline" ? "active" : ""}" type="button" data-tab="timeline">执行时间线</button>
-        <button class="tab ${state.activeTab === "prompt" ? "active" : ""}" type="button" data-tab="prompt">Prompt</button>
-        <button class="tab ${state.activeTab === "stderr" ? "active" : ""}" type="button" data-tab="stderr">Stderr${stderrLen ? " •" : ""}</button>
-      </div>
-      <div class="detail-body" id="detail-body">${state.detailError ? `<div class="error-note">${esc(state.detailError)}</div>` : ""}${bodyHtml}</div>
-    </div>
-  `;
-}
-
-function syncComposerModelSelect(w) {
-  const sel = document.getElementById("composer-model");
-  if (!sel) return;
-  const models = state.data?.availableModels?.models || [];
-  const curModel = w?.model || "";
-  const sig = `${curModel}|${models.map((m) => m.slug).join(",")}`;
-  if (sig === state.composerModelSig) return;
-  state.composerModelSig = sig;
-
-  const prevVal = state.selectedComposerModel || "";
-  const groups = models.filter((m) => m.isGroup);
-  const direct = models.filter((m) => !m.isGroup);
-  const parts = [
-    `<option value="">${esc(curModel ? `保持当前 (${curModel})` : "保持当前模型")}</option>`,
-  ];
-  if (groups.length > 0) {
-    parts.push(
-      `<optgroup label="Routing Groups">${groups
-        .map((m) => `<option value="${esc(m.slug)}">${esc(m.slug)} — ${esc(m.displayName)}</option>`)
-        .join("")}</optgroup>`
-    );
-  }
-  if (direct.length > 0) {
-    parts.push(
-      `<optgroup label="Direct Models">${direct
-        .map((m) => `<option value="${esc(m.slug)}">${esc(m.slug)}</option>`)
-        .join("")}</optgroup>`
-    );
-  }
-  sel.innerHTML = parts.join("");
-  if (prevVal && models.some((m) => m.slug === prevVal)) {
-    sel.value = prevVal;
-  } else {
-    sel.value = "";
-    state.selectedComposerModel = "";
-  }
-}
-
-function updateComposer() {
-  const bar = document.getElementById("composer-bar");
-  const sel = document.getElementById("composer-model");
-  const inp = document.getElementById("composer-input");
-  const btn = document.getElementById("composer-btn");
-  if (!bar || !inp || !btn) return;
-
-  const swarm = state.data?.currentSwarm;
-  if (!swarm || !state.canCallServer || state.topView !== "swarm") {
-    bar.classList.add("hidden");
-    return;
-  }
-
-  if (state.viewMode === "board") {
-    bar.classList.remove("hidden");
-    sel?.classList.add("hidden");
-    inp.placeholder = "向共享消息板广播一条协调备注…";
-    btn.textContent = "发布";
-    inp.disabled = state.busyAction;
-    btn.disabled = state.busyAction;
-    return;
-  }
-
-  if (state.viewMode === "worker") {
-    const w = (swarm.workers || []).find((x) => x.name === state.selectedWorker);
-    if (canResumeWorker(w)) {
-      bar.classList.remove("hidden");
-      if (sel) {
-        const hasModels = (state.data?.availableModels?.models || []).length > 0;
-        if (hasModels) {
-          sel.classList.remove("hidden");
-          syncComposerModelSelect(w);
-          sel.disabled = state.busyAction;
-        } else {
-          sel.classList.add("hidden");
-        }
-      }
-      inp.placeholder = `向 @${w.name} 发送追问或修改意见（codex exec resume）…`;
-      btn.textContent = "继续执行";
-      inp.disabled = state.busyAction;
-      btn.disabled = state.busyAction;
-      return;
-    }
-  }
-  inp.disabled = true;
-  btn.disabled = true;
-  bar.classList.add("hidden");
-}
-
-// Keep unchanged panes mounted (especially static turns, DAG and large reports).
-const lastHtml = new WeakMap();
-function updatePane(el, html) {
-  if (lastHtml.get(el) === html) return;
-  el.innerHTML = html;
-  lastHtml.set(el, html);
-}
-
-let previousSwarm = null;
-let previousDetail = null;
-let countdownTimer;
-function updateCountdowns() {
-  clearTimeout(countdownTimer);
-  if (document.hidden) return;
-  let active = false;
-  for (const el of document.querySelectorAll("[data-retry-at]")) {
-    const deadline = Number(el.dataset.retryAt);
-    el.textContent = retryDelay(deadline);
-    if (deadline > Date.now()) active = true;
-  }
-  if (active) countdownTimer = setTimeout(updateCountdowns, 1000);
-}
-
-function render() {
-  const topSlot = document.getElementById("topbar-slot");
-  const kpiSlot = document.getElementById("kpi-slot");
-  const contentSlot = document.getElementById("content-slot");
-  if (!topSlot || !kpiSlot || !contentSlot) return;
-  const oldFleet = document.getElementById("fleet-list");
-  if (oldFleet) state.fleetScroll = oldFleet.scrollTop;
-  const data = state.data;
-  const swarm = data?.currentSwarm;
-  const fleet = state.topView === "fleet";
-  const stale = state.error ? `<div class="error-note" role="status">同步失败 · ${esc(state.error)}</div>` : "";
-  updatePane(topSlot, data ? renderTopbar(data) + stale : "");
-  updatePane(kpiSlot, !fleet && swarm ? renderKpiBar(swarm) : "");
-  if (!data) {
-    updatePane(contentSlot, `<div class="empty">
-      <div class="empty-title">${state.error ? "连接或加载失败" : state.connecting ? "正在连接 Codex Swarm…" : "正在加载…"}</div>
-      <div class="empty-sub">${esc(state.error || "正在同步本地 Codex 蜂群状态。")}</div>
-      <button class="btn btn-primary" id="btn-retry" type="button" ${state.connecting ? "disabled" : ""}>${state.connecting ? "连接中…" : "重试连接"}</button>
-    </div>`);
-  } else if (fleet) {
-    updatePane(contentSlot, renderFleetView(data));
-    const list = document.getElementById("fleet-list");
-    if (list) list.scrollTop = state.fleetScroll;
-  } else if (!swarm) {
-    updatePane(contentSlot, `<div class="empty">
-      <div class="empty-title">还没有 Codex Swarm 记录</div>
-      <div class="empty-sub">派出 worker 后，这里会显示实时进展、报告和执行时间线。</div>
-      <button class="btn btn-primary" id="btn-empty-refresh" type="button">立即刷新</button>
-    </div>`);
-  } else {
-    const sameSwarm = previousSwarm === swarm.meta.swarmId;
-    const detailKey = JSON.stringify([swarm.meta.swarmId, state.viewMode, state.selectedWorker, state.selectedTurn, state.activeTab, state.selectedArtifactId]);
-    const rosterY = sameSwarm && document.getElementById("roster-list")?.scrollTop;
-    const detailY = detailKey === previousDetail && document.getElementById("detail-body")?.scrollTop;
-    previousSwarm = swarm.meta.swarmId;
-    previousDetail = detailKey;
-    updatePane(contentSlot, `<div class="main"><div id="roster-slot"></div><div id="detail-slot"></div></div>`);
-    updatePane(document.getElementById("roster-slot"), renderRoster(swarm));
-    const detailHtml = state.viewMode === "board" ? renderBoardDetail(swarm)
-      : state.viewMode === "artifacts" ? renderArtifactsDetail(swarm)
-      : state.viewMode === "pipelines" ? renderPipelinesDetail(swarm) : renderWorkerDetail(swarm);
-    updatePane(document.getElementById("detail-slot"), detailHtml);
-    const roster = document.getElementById("roster-list");
-    const detail = document.getElementById("detail-body");
-    if (roster) roster.scrollTop = rosterY || 0;
-    if (detail) detail.scrollTop = detailY || 0;
-  }
-  updateCountdowns();
-  updateComposer();
-}
-
-function openWorker(name, turn = null, tab = "output") {
-  const w = state.data?.currentSwarm?.workers?.find(w => w.name === name);
-  if (!w || (turn != null && (!Number.isInteger(turn) || turn < 1 || turn > w.turnCount))) {
-    showToast("目标 worker 或轮次暂不可用");
-    return;
-  }
-  selectWorker(name, turn, tab);
-  if (state.connected && state.canCallServer) void loadWorkerDetail();
-  else render();
-}
-
-// Attach once. Polls can replace individual panes without duplicating actions.
-const shell = document.getElementById("app-shell");
-shell.addEventListener("change", e => {
-  if (e.target.id === "tier-select") {
-    void changeQuotaTier(e.target.value);
-  } else if (e.target.id === "swarm-select") {
-    state.pendingJump = null;
-    state.selectedSwarmId = e.target.value || null;
-    resetSelection();
-    state.viewMode = "worker";
-    void refreshState();
-  } else if (e.target.id === "turn-select") {
-    openWorker(state.selectedWorker, Number(e.target.value), state.activeTab);
-  }
-});
-
-shell.addEventListener("click", e => {
-  const el = e.target.closest("button, [data-worker]");
-  if (!el || el.disabled) return;
-  const d = el.dataset;
-  switch (el.id) {
-    case "btn-retry": case "btn-empty-refresh": case "btn-refresh": return void refreshState();
-    case "btn-live":
-      state.autoRefresh = !state.autoRefresh;
-      render();
-      return schedulePoll();
-    case "btn-kill-all": return void handleKillWorker(null, true);
-    case "btn-kill-selected": return void handleKillWorker(state.selectedWorker);
-    case "btn-load-more-art": return void loadArtifact(state.selectedArtifactId, { append: true });
-    case "btn-toggle-md": state.showRawOutput = !state.showRawOutput; return render();
-    case "btn-toggle-raw": state.showRawEvents = !state.showRawEvents; return render();
-  }
-  if (d.killWorker) return void handleKillWorker(d.killWorker);
-  if (d.topView) {
-    if (state.pendingJump) {
-      stateReqSeq++;
-      state.pendingJump = null;
-      state.selectedSwarmId = state.data?.currentSwarm?.meta?.swarmId ?? null;
-      schedulePoll();
-    }
-    state.topView = d.topView;
-    render();
-    if (d.topView === "swarm" && state.viewMode === "worker") void loadWorkerDetail();
-    return;
-  }
-  if (d.jumpSwarm) {
-    state.pendingJump = { swarmId: d.jumpSwarm, name: d.jumpWorker, turn: Number(d.turn) || null };
-    state.selectedSwarmId = d.jumpSwarm;
-    return void refreshState();
-  }
-  if (d.openWorker || d.openError) return openWorker(d.openWorker || d.openError, Number(d.turn) || null, d.openError ? "stderr" : "output");
-  if (d.openArtifact) {
-    state.viewMode = "artifacts";
-    return void loadArtifact(d.openArtifact);
-  }
-  if (d.viewMode) state.viewMode = d.viewMode;
-  else if (d.tab) state.activeTab = d.tab;
-  else if (d.filter || d.sortIssues != null) {
-    const fleet = state.topView === "fleet";
-    if (d.filter) state[fleet ? "fleetFilter" : "rosterFilter"] = d.filter;
-    else state.issuesFirst = !state.issuesFirst;
-    const list = document.getElementById(fleet ? "fleet-list" : "roster-list");
-    if (list) list.scrollTop = 0;
-  } else {
-    const card = el.closest("[data-worker]");
-    if (card) openWorker(card.dataset.worker);
-    return;
-  }
-  render();
-});
-
-document.getElementById("composer-model")?.addEventListener("change", (e) => {
-  state.selectedComposerModel = e.target.value || "";
-});
-document.getElementById("composer-btn")?.addEventListener("click", () => void submitComposer());
-document.getElementById("composer-input")?.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-    e.preventDefault();
-    void submitComposer();
-  }
-});
-
-function createAppInstance(gen) {
-  const inst = new App({ name: "Codex Swarm", version: "0.4.0" }, {});
-  inst.ontoolinput = ({ arguments: args }) => {
-    if (gen !== connectGen) return;
-    if (args?.swarmId) {
-      stateReqSeq++;
-      state.pendingJump = null;
-      state.selectedSwarmId = args.swarmId;
-      resetSelection();
-    }
-  };
+  const inst = new App({ name: "Codex Swarm", version: "0.5.0" }, {});
+  // Register handlers before connect() so initial tool notifications are never dropped.
+  inst.ontoolinput = ({ arguments: args }) => { if (gen === seqs.connect && args?.swarmId) { seqs.state++; state.selectedSwarmId = args.swarmId; } };
   inst.ontoolresult = (result) => {
-    if (gen !== connectGen) return;
-    stateReqSeq++;
-    if (result?.isError) {
-      state.error = result?.content?.[0]?.text || "工具调用返回错误";
-      render();
-      schedulePoll();
-      return;
-    }
+    if (gen !== seqs.connect) return;
+    seqs.state++;
+    if (result?.isError) { state.error = result?.content?.[0]?.text || "Tool call failed"; render(); return schedulePoll(); }
     if (result?.structuredContent) {
       ingestState(result.structuredContent);
       render();
-      if (state.topView === "swarm" && state.viewMode === "worker" && state.selectedWorker) {
-        void loadWorkerDetail();
-      }
+      if (state.inspector.worker) void loadWorkerDetail();
       schedulePoll();
     }
   };
-  inst.onhostcontextchanged = (ctx) => {
-    if (gen !== connectGen) return;
-    applyTheme(ctx);
-  };
-  return inst;
-}
-
-async function boot() {
-  if (state.connecting) return;
-  state.connecting = true;
-  state.error = null;
-  render();
-
-  const myGen = ++connectGen;
-  if (app) {
-    try {
-      await app.close?.();
-    } catch {
-      // ignore
-    }
-    app = null;
-  }
+  inst.onhostcontextchanged = (ctx) => { if (gen === seqs.connect) applyTheme(ctx); };
 
   let timeoutId = null;
-  const inst = createAppInstance(myGen);
   try {
     await Promise.race([
       inst.connect(),
-      new Promise((_, reject) => {
-        timeoutId = setTimeout(() => reject(new Error("MCP App 初始化超时，请点击重试")), 8000);
-      }),
+      new Promise((_, reject) => { timeoutId = setTimeout(() => reject(new Error("MCP App initialization timed out")), 8000); }),
     ]);
-    clearTimeout(timeoutId);
-    if (myGen !== connectGen) {
-      try { await inst.close?.(); } catch {}
-      return;
-    }
+    if (gen !== seqs.connect) return closeInst(inst);
     app = inst;
     state.connected = true;
-    const caps = app.getHostCapabilities?.();
-    state.canCallServer = caps ? Boolean(caps.serverTools ?? true) : true;
+    state.canCallServer = Boolean(app.getHostCapabilities?.()?.serverTools ?? true);
     applyTheme(app.getHostContext());
-    if (!state.data && state.canCallServer) {
-      await refreshState({ silent: true });
-    } else {
-      render();
-    }
+    if (!state.data && state.canCallServer) await refreshState({ silent: true });
+    else render();
     schedulePoll();
   } catch (err) {
-    clearTimeout(timeoutId);
-    try {
-      await inst.close?.();
-    } catch {
-      // ignore
-    }
-    if (myGen === connectGen) {
-      state.connected = false;
+    await closeInst(inst);
+    if (gen === seqs.connect) {
+      Object.assign(state, { connected: false, error: err instanceof Error ? err.message : String(err) });
       app = null;
-      state.error = err instanceof Error ? err.message : String(err);
       render();
     }
   } finally {
-    if (myGen === connectGen) {
-      state.connecting = false;
-      if (!state.connected) render();
-    }
+    clearTimeout(timeoutId);
+    if (gen === seqs.connect) { state.connecting = false; if (!state.connected) render(); }
   }
 }
 

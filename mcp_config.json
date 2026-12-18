@@ -6,34 +6,16 @@
         "${PLUGIN_ROOT}/server/mcp-server.mjs"
       ],
       "tools": {
-        "swarm_spawn": {
+        "swarm": {
           "eager": true
         },
-        "swarm_send": {
+        "post_message": {
           "eager": true
         },
-        "swarm_status": {
+        "read_board": {
           "eager": true
         },
         "swarm_wait": {
-          "eager": true
-        },
-        "swarm_board": {
-          "eager": true
-        },
-        "swarm_read": {
-          "eager": true
-        },
-        "swarm_kill": {
-          "eager": true
-        },
-        "swarm_create": {
-          "eager": true
-        },
-        "swarm_artifact": {
-          "eager": true
-        },
-        "swarm_pipeline": {
           "eager": true
         },
         "swarm_dashboard": {

@@ -2,37 +2,17 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+const HARD_MAX_CONCURRENT = 24;
+
+const tier = (id, label, shortLabel, maxConcurrent, recommendedFanOut, defaultReasoningEffort) =>
+  Object.freeze({ id, label, shortLabel, maxConcurrent, recommendedFanOut, defaultReasoningEffort });
+
 export const QUOTA_TIERS = Object.freeze({
-  plus: Object.freeze({
-    id: "plus", label: "Plus ($20/mo)", shortLabel: "Plus · 4路",
-    maxConcurrent: 4, recommendedFanOut: "1-4",
-    defaultReasoningEffort: "medium", defaultQualityProfile: "standard",
-    defaultMaxRevisions: 1, defaultMaxReviewRounds: 1, allowBestOfN: false, autoCritic: false,
-  }),
-  pro100: Object.freeze({
-    id: "pro100", label: "Pro ($100/mo)", shortLabel: "Pro $100 · 12路",
-    maxConcurrent: 12, recommendedFanOut: "2-8",
-    defaultReasoningEffort: "medium", defaultQualityProfile: "standard",
-    defaultMaxRevisions: 1, defaultMaxReviewRounds: 1, allowBestOfN: false, autoCritic: true,
-  }),
-  pro200: Object.freeze({
-    id: "pro200", label: "Pro ($200/mo)", shortLabel: "Pro $200 · 20路",
-    maxConcurrent: 20, recommendedFanOut: "4-16",
-    defaultReasoningEffort: "high", defaultQualityProfile: "deep",
-    defaultMaxRevisions: 2, defaultMaxReviewRounds: 2, allowBestOfN: true, autoCritic: true,
-  }),
-  pro500: Object.freeze({
-    id: "pro500", label: "Pro ($500/mo)", shortLabel: "Pro $500 · 24路",
-    maxConcurrent: 24, recommendedFanOut: "6-20",
-    defaultReasoningEffort: "high", defaultQualityProfile: "deep",
-    defaultMaxRevisions: 2, defaultMaxReviewRounds: 2, allowBestOfN: true, autoCritic: true,
-  }),
-  unlimited: Object.freeze({
-    id: "unlimited", label: "Unlimited / Pool", shortLabel: "Unlimited · 24路",
-    maxConcurrent: 24, recommendedFanOut: "all independent slices (up to 24)",
-    defaultReasoningEffort: "high", defaultQualityProfile: "deep",
-    defaultMaxRevisions: 2, defaultMaxReviewRounds: 3, allowBestOfN: true, autoCritic: true,
-  }),
+  plus: tier("plus", "Plus ($20/mo)", "Plus · 4路", 4, "1-4", "medium"),
+  pro100: tier("pro100", "Pro ($100/mo)", "Pro $100 · 12路", 12, "2-8", "medium"),
+  pro200: tier("pro200", "Pro ($200/mo)", "Pro $200 · 20路", 20, "4-16", "high"),
+  pro500: tier("pro500", "Pro ($500/mo)", "Pro $500 · 24路", 24, "6-20", "high"),
+  unlimited: tier("unlimited", "Unlimited / Pool", "Unlimited · 24路", 24, "all independent slices (up to 24)", "high"),
 });
 
 export function listQuotaTiers() {
@@ -50,32 +30,29 @@ export function normalizeQuotaTier(raw) {
 }
 
 function readSettings(dataDir) {
-  const file = path.join(dataDir, "settings.json");
-  let raw;
   try {
-    raw = fs.readFileSync(file, "utf8");
+    const settings = JSON.parse(fs.readFileSync(path.join(dataDir, "settings.json"), "utf8"));
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
+      throw new Error("Invalid settings.json. Expected a JSON object.");
+    }
+    return settings;
   } catch (err) {
     if (err.code === "ENOENT") return {};
     throw err;
   }
-  // Never replace unreadable settings or silently raise a broken cap to 24.
-  const settings = JSON.parse(raw);
-  if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
-    throw new Error("Invalid settings.json. Expected a JSON object.");
-  }
-  return settings;
 }
 
 export function getQuotaTierConfig(dataDir) {
-  const env = process.env.CODEX_SWARM_TIER;
-  if (env !== undefined) return { ...QUOTA_TIERS[normalizeQuotaTier(env)], source: "env" };
+  if (process.env.CODEX_SWARM_TIER !== undefined) {
+    return { ...QUOTA_TIERS[normalizeQuotaTier(process.env.CODEX_SWARM_TIER)], source: "env" };
+  }
   const saved = dataDir ? readSettings(dataDir).quotaTier : undefined;
   if (saved !== undefined) return { ...QUOTA_TIERS[normalizeQuotaTier(saved)], source: "settings" };
   return { ...QUOTA_TIERS.unlimited, source: "default" };
 }
 
-export function setQuotaTier(dataDir, tier) {
-  const quotaTier = normalizeQuotaTier(tier);
+export function setQuotaTier(dataDir, tierName) {
+  const quotaTier = normalizeQuotaTier(tierName);
   const settings = { ...readSettings(dataDir), quotaTier, updatedAt: new Date().toISOString() };
   fs.mkdirSync(dataDir, { recursive: true });
   const file = path.join(dataDir, "settings.json");
@@ -88,4 +65,10 @@ export function setQuotaTier(dataDir, tier) {
   }
   const active = getQuotaTierConfig(dataDir);
   return active.source === "env" ? { ...active, savedTier: quotaTier } : active;
+}
+
+export function getMaxConcurrent(dataDir = null, tierCfg = null) {
+  const parsed = Number.parseInt(process.env.CODEX_SWARM_MAX_CONCURRENT ?? "", 10);
+  if (Number.isInteger(parsed) && parsed >= 1) return Math.min(parsed, HARD_MAX_CONCURRENT);
+  return (tierCfg ?? getQuotaTierConfig(dataDir)).maxConcurrent;
 }
