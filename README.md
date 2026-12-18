@@ -7,7 +7,7 @@ Codex Swarm is a zero-DAG, native-swarm Antigravity plugin for parallel local Op
 - Persistent `codex app-server` v2 engine: one lazy-started `codex app-server --stdio --disable apps` process multiplexes all worker threads (`experimentalApi: true`), eliminating per-turn CLI startup, file polling, and lockfiles. Omitting `model` inherits `~/.codex/config.toml`.
 - In-process `dynamicTools` with auto-post fallback: workers call `post_message`, `read_board`, and scoped `swarm` over JSON-RPC with strict ACLs (no sandbox escalation, helper ownership checks). If a worker ends a turn in plain text without calling `post_message`, the runtime auto-posts its final answer (`autoPosted: true`, prefixing `@<addedBy> ` when unaddressed).
 - Channels, mentions, and mid-turn steering: swarms start with `main` and support area channels (`#parser`, `#ui`). `@name`, `@prefix`, `@#channel`, and `@all` wake idle workers in <1ms over an in-memory event bus, steer active turns via `turn/steer` (queuing on completion races), and resume `stopped` threads after restarts.
-- Warm `fork` and model hot-swap: `codex_swarm{action:"add", fork:"<worker>"}` branches a `waiting`/`stopped` worker's thread with its history and `dynamicTools`. `codex_swarm{action:"model"}` switches a `waiting`/`stopped` worker's model or effort without losing conversation history and auto-resumes failed or pending work.
+- Warm `fork` and model hot-swap: `codex_worker_add{fork:"<worker>"}` branches a `waiting`/`stopped` worker's thread with its history and `dynamicTools`. `codex_worker_control{action:"model"}` switches a `waiting`/`stopped` worker's model or effort without losing conversation history and auto-resumes failed or pending work.
 - Zero-token stall detection: a deterministic server monitor (`agent: "monitor"`) inspects the cursor table across 5 cases (results without `@coordinator`, unread coordinator posts, unanswered `@mentions` with 1 re-ping before escalation, channel/chain deadlocks, and all-idle swarms), with anti-spam throttling and automatic dormancy on `[done] <summary>`.
 
 ## Install
@@ -27,11 +27,14 @@ git clone https://github.com/LI-VIOLIENT/codex-swarm.git ~/.gemini/config/plugin
 
 ## MCP Tools
 
-Five model-facing tools are registered as eager in `mcp_config.json` (five separate `app_*` tools serve the dashboard with `visibility: ["app"]` and are hidden from the model):
+Eight slim model-facing tools are exposed by `mcp_config.json` (five separate `app_*` tools serve the dashboard with `visibility: ["app"]` and are hidden from the model):
 
 | Tool | Purpose |
 | --- | --- |
-| `codex_swarm` | `title`, `status`, `models`, `add` (`n`/`tasks`/`fork`/`workspace`/`channels`), `model`, `channel`, `kill`, `merge_check`, `integrate`, `set_tier` |
+| `codex_swarm` | `title`, `status`, `models`, `set_tier` |
+| `codex_worker_add` | Spawn worker(s) (`n`/`tasks`/`fork`/`workspace`/`sandbox`/`channels`/`model`/`effort`) |
+| `codex_worker_control` | `model` (hot-swap), `kill` (permanent + worktree/thread cleanup) |
+| `codex_swarm_ops` | `channel` (`create`/`subscribe`/`unsubscribe`/`list`/`archive`), `merge_check`, `integrate` |
 | `codex_post_message` | Post to `main` or an area channel with `@name`, `@prefix`, `@#channel`, or `@all` mentions |
 | `codex_read_board` | Read posts by `since`, `seqs`, or `channel` (`"*"` for all), or inspect the cursor table (`status: true`) |
 | `codex_swarm_wait` | Event-driven wait for matching board posts (up to 145s over MCP, up to 3600s via `--cli codex_swarm_wait`) |
@@ -41,18 +44,18 @@ Five model-facing tools are registered as eager in `mcp_config.json` (five separ
 
 > Run a Codex swarm to fix the parser and formatter in parallel managed worktrees, have a read-only verifier check both diffs and tests, run `merge_check` and `integrate`, and open the dashboard.
 
-Typical coordinator loop: `codex_swarm{action:"title"}` -> optional `codex_swarm{action:"channel", op:"create"}` -> `codex_swarm{action:"add"}` -> `codex_swarm_dashboard` -> `codex_swarm_wait{since}` -> `codex_read_board{since}` -> `codex_swarm{action:"merge_check"}` + `codex_swarm{action:"integrate"}` -> `codex_post_message{text:"[done] ..."}` -> `codex_swarm{action:"kill", name:"all"}`. See [skills/codex-swarm/SKILL.md](skills/codex-swarm/SKILL.md) for the full coordinator workflow.
+Typical coordinator loop: `codex_swarm{action:"title"}` -> optional `codex_swarm_ops{action:"channel", op:"create"}` -> `codex_worker_add` -> `codex_swarm_dashboard` -> `codex_swarm_wait{since}` -> `codex_read_board{since}` -> `codex_swarm_ops{action:"merge_check"}` + `codex_swarm_ops{action:"integrate"}` -> `codex_post_message{text:"[done] ..."}` -> `codex_worker_control{action:"kill", name:"all"}`. See [skills/codex-swarm/SKILL.md](skills/codex-swarm/SKILL.md) for the full coordinator workflow.
 
 ## Worktrees & Integration
 
-On `codex_swarm{action:"add"}`, `sandbox` defaults to `"read-only"` when `workspace` is `"inherit"` and `"workspace-write"` when `workspace` is `"worktree"` (alias `"share"`). Managed worktrees check out `HEAD` on `swarm/<shortId>/<name>` under `<dataDir>/worktrees/`.
+On `codex_worker_add`, `sandbox` defaults to `"read-only"` when `workspace` is `"inherit"` and `"workspace-write"` when `workspace` is `"worktree"` (alias `"share"`). Managed worktrees check out `HEAD` on `swarm/<shortId>/<name>` under `<dataDir>/worktrees/`.
 
-Once authors are `waiting` or `stopped`, run `codex_swarm{action:"merge_check"}` for a read-only pairwise overlap check across committed, staged, unstaged, and untracked paths (honoring `core.ignorecase` and file/directory prefix collisions). Then preview with `codex_swarm{action:"integrate", dryRun: true}` and apply with `codex_swarm{action:"integrate"}`:
+Once authors are `waiting` or `stopped`, run `codex_swarm_ops{action:"merge_check"}` for a read-only pairwise overlap check across committed, staged, unstaged, and untracked paths (honoring `core.ignorecase` and file/directory prefix collisions). Then preview with `codex_swarm_ops{action:"integrate", dryRun: true}` and apply with `codex_swarm_ops{action:"integrate"}`:
 
 - `strategy: "patch"` (default): validates and applies tracked binary diffs plus untracked files, blocks symlink escapes and collisions, and writes nothing on conflict.
 - `strategy: "merge"`: pre-checks with `git merge-tree` and merges clean committed branches via `git merge --no-ff`.
 
-Always land changes before `codex_swarm{action:"kill"}`, which removes worktrees and deletes forked Codex threads child-before-parent.
+Always land changes before `codex_worker_control{action:"kill"}`, which removes worktrees and deletes forked Codex threads child-before-parent.
 
 ## Quota Tiers & Environment
 

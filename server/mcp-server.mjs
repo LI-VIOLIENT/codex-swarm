@@ -28,16 +28,36 @@ const toolDef = (name, description, properties, required, extra) => ({
 export const TOOLS = [
   toolDef(
     "codex_swarm",
-    "Manage a zero-DAG Codex swarm: title, status (roster/slots or listAll), models, add (worker, n/tasks, or fork; workspace 'inherit' defaults sandbox 'read-only', 'worktree'/'share' defaults 'workspace-write'), model (hot-swap), channel (create/subscribe/unsubscribe/list/archive), kill (permanent + worktree/thread cleanup), merge_check, integrate, set_tier.",
+    "Manage a Codex swarm session: title (create/rename with cwd, defaultModel, defaultEffort, tier), status (roster/slots or listAll), models (list models/rate limits), or set_tier (plus|pro100|pro200|pro500|unlimited).",
     {
-      action: { type: "string", enum: ["title", "status", "models", "add", "model", "channel", "kill", "merge_check", "integrate", "set_tier"] },
-      swarmId: S, title: S, cwd: S, newSwarm: B, defaultModel: S, defaultEffort: EFFORT, quotaTier: QUOTA_TIER, planPath: S,
-      listAll: B, all: B, name: S, brief: S, n: I(1, 24), tasks: { type: "array", items: S, minItems: 1, maxItems: 24 },
-      fork: S, channels: { type: "array", items: S }, workspace: { type: "string", enum: ["inherit", "worktree", "share"] },
-      model: S, effort: EFFORT, sandbox: SANDBOX, role: S, reason: S,
-      op: { type: "string", enum: ["create", "subscribe", "unsubscribe", "list", "archive"] }, channel: S, topic: S, fromSeq: I(1),
-      workers: { type: "array", items: S }, dryRun: B, includeUntracked: B, strategy: { type: "string", enum: ["patch", "merge"] },
-      tier: QUOTA_TIER,
+      action: { type: "string", enum: ["title", "status", "models", "set_tier"] },
+      swarmId: S, title: S, cwd: S, newSwarm: B, defaultModel: S, defaultEffort: S, tier: S, listAll: B, all: B,
+    },
+    ["action"]
+  ),
+  toolDef(
+    "codex_worker_add",
+    "Add Codex worker(s) to a swarm (single, n copies, tasks as JSON array string or newline-separated list, or fork from waiting/stopped worker). workspace: 'inherit' (default, sandbox 'read-only') | 'worktree' | 'share' (sandbox 'workspace-write'). channels: comma-separated names.",
+    {
+      swarmId: S, name: S, brief: S, n: I(1, 24), tasks: S, fork: S, channels: S, workspace: S, sandbox: S, model: S, effort: S,
+    },
+    ["name", "brief"]
+  ),
+  toolDef(
+    "codex_worker_control",
+    "Hot-swap a waiting/stopped worker's model/effort (keeping thread history) or permanently kill worker(s) (deleting managed worktrees and forked threads child-before-parent).",
+    {
+      action: { type: "string", enum: ["model", "kill"] },
+      swarmId: S, name: S, model: S, effort: S, reason: S,
+    },
+    ["action", "name"]
+  ),
+  toolDef(
+    "codex_swarm_ops",
+    "Manage area channels (action='channel', op='create'|'subscribe'|'unsubscribe'|'list'|'archive') or check/integrate managed Git worktrees (action='merge_check'|'integrate', strategy='patch'|'merge', workers=comma-separated names).",
+    {
+      action: { type: "string", enum: ["channel", "merge_check", "integrate"] },
+      swarmId: S, op: S, channel: S, name: S, topic: S, fromSeq: I(1), workers: S, dryRun: B, strategy: S,
     },
     ["action"]
   ),
@@ -162,7 +182,7 @@ const formatPosts = (posts) =>
 async function handleSwarmTool(runtime, args) {
   switch (args.action) {
     case "title": {
-      const meta = runtime.setTitle(args);
+      const meta = runtime.setTitle({ ...args, quotaTier: args.quotaTier ?? args.tier });
       return `Swarm "${meta.title}" (${meta.swarmId})\ncwd: ${meta.cwd}`;
     }
     case "status": {
@@ -227,10 +247,29 @@ async function handleSwarmTool(runtime, args) {
   }
 }
 
-export async function executeTool(runtime, name, args = {}, { allowLongWait = false } = {}) {
+function parseStringList(val, splitNewlines = false) {
+  if (val == null || Array.isArray(val)) return val;
+  if (typeof val !== "string") return val;
+  const trimmed = val.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[")) {
+    try { const parsed = JSON.parse(trimmed); if (Array.isArray(parsed)) return parsed.map(String); } catch {}
+  }
+  return trimmed.split(splitNewlines ? /\r?\n/ : /[\s,]+/).map((s) => s.trim()).filter(Boolean);
+}
+
+export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait = false } = {}) {
+  const merged = rawArgs?.options && typeof rawArgs.options === "object" ? { ...rawArgs.options, ...rawArgs } : { ...rawArgs };
+  if (typeof merged.tasks === "string") merged.tasks = parseStringList(merged.tasks, true);
+  if (typeof merged.channels === "string") merged.channels = parseStringList(merged.channels, false);
+  if (typeof merged.workers === "string") merged.workers = parseStringList(merged.workers, false);
+  const args = merged;
   switch (name) {
     case "codex_swarm":
+    case "codex_worker_control":
+    case "codex_swarm_ops":
     case "swarm": return handleSwarmTool(runtime, args);
+    case "codex_worker_add": return handleSwarmTool(runtime, { ...args, action: "add" });
     case "codex_post_message":
     case "post_message": {
       const res = runtime.postMessage(args.swarmId, { agent: "coordinator", channel: args.channel, text: args.text });

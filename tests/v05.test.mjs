@@ -723,12 +723,12 @@ describe("9. MCP stdio E2E: NDJSON & Content-Length framing, resources, tools, s
 
     const modelTools = TOOLS.filter((tool) => !tool._meta?.ui?.visibility?.includes("app"));
     const appTools = TOOLS.filter((tool) => tool._meta?.ui?.visibility?.includes("app"));
-    assert.deepEqual([modelTools.length, appTools.length], [5, 5]);
+    assert.deepEqual([modelTools.length, appTools.length], [8, 5]);
     const mcpCfg = JSON.parse(read(ROOT, "mcp_config.json"));
-    const cfgEager = Object.entries(mcpCfg.mcpServers?.swarm?.tools || {}).filter(([, v]) => v?.eager).map(([k]) => k);
-    assert.deepEqual([...cfgEager].sort(), modelTools.map((x) => x.name).sort());
+    assert.equal(mcpCfg.mcpServers?.swarm?.command, "node");
+    const modelNames = modelTools.map((x) => x.name);
     for (const reserved of ["swarm", "post_message", "read_board", "swarm_wait"]) {
-      assert.equal(cfgEager.includes(reserved), false, `MCP tool name "${reserved}" must not collide with built-in native swarm tools`);
+      assert.equal(modelNames.includes(reserved), false, `MCP tool name "${reserved}" must not collide with built-in native swarm tools`);
     }
 
     // Content-Length framing: initialize, resources/list, resources/read, -32002 unknown URI, tools/list
@@ -742,7 +742,7 @@ describe("9. MCP stdio E2E: NDJSON & Content-Length framing, resources, tools, s
     assert.deepEqual([resList.result.resources[0].uri, resList.result.resources[0].mimeType, resRead.result.contents[0].mimeType], [APP_URI, APP_MIME_TYPE, APP_MIME_TYPE]);
     assert.match(resRead.result.contents[0].text, /^<!doctype html>/i);
     assert.equal((await cl.request("resources/read", { uri: "ui://codex-swarm/missing.html" })).error.code, -32002);
-    assert.equal((await cl.request("tools/list")).result.tools.length, 10);
+    assert.equal((await cl.request("tools/list")).result.tools.length, 13);
     await cl.close();
 
     // NDJSON framing: event-driven codex_swarm_wait + codex_swarm_dashboard < 1 MiB + app_* tools
@@ -750,8 +750,8 @@ describe("9. MCP stdio E2E: NDJSON & Content-Length framing, resources, tools, s
     t.after(() => nd.close());
     const call = (name, args = {}) => nd.request("tools/call", { name, arguments: args });
     assert.equal((await nd.request("initialize", { protocolVersion: "2025-11-25" })).result.protocolVersion, "2025-11-25");
-    assert.equal((await call("codex_swarm", { action: "title", title: "MCP E2E", cwd: tmp })).result.isError, false);
-    assert.equal((await call("codex_swarm", { action: "add", name: "fast-w", brief: '[[DELAY:140]] [[TOOL:post_message:{"text":"@coordinator [done] woke promptly"}]]' })).result.isError, false);
+    assert.equal((await call("codex_swarm", { action: "title", title: "MCP E2E", cwd: tmp, newSwarm: true })).result.isError, false);
+    assert.equal((await call("codex_worker_add", { name: "fast-w", brief: '[[DELAY:140]] [[TOOL:post_message:{"text":"@coordinator [done] woke promptly"}]]', sandbox: "read-only" })).result.isError, false);
 
     const t0 = performance.now();
     const waitRes = await call("codex_swarm_wait", { since: 1, mentions_only: true, timeoutSec: 30 });

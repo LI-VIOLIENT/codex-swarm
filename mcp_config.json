@@ -4,24 +4,7 @@
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/server/mcp-server.mjs"
-      ],
-      "tools": {
-        "codex_swarm": {
-          "eager": true
-        },
-        "codex_post_message": {
-          "eager": true
-        },
-        "codex_read_board": {
-          "eager": true
-        },
-        "codex_swarm_wait": {
-          "eager": true
-        },
-        "codex_swarm_dashboard": {
-          "eager": true
-        }
-      }
+      ]
     }
   }
 }
