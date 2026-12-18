@@ -6,19 +6,19 @@
         "${PLUGIN_ROOT}/server/mcp-server.mjs"
       ],
       "tools": {
-        "swarm": {
+        "codex_swarm": {
           "eager": true
         },
-        "post_message": {
+        "codex_post_message": {
           "eager": true
         },
-        "read_board": {
+        "codex_read_board": {
           "eager": true
         },
-        "swarm_wait": {
+        "codex_swarm_wait": {
           "eager": true
         },
-        "swarm_dashboard": {
+        "codex_swarm_dashboard": {
           "eager": true
         }
       }

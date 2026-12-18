@@ -725,8 +725,11 @@ describe("9. MCP stdio E2E: NDJSON & Content-Length framing, resources, tools, s
     const appTools = TOOLS.filter((tool) => tool._meta?.ui?.visibility?.includes("app"));
     assert.deepEqual([modelTools.length, appTools.length], [5, 5]);
     const mcpCfg = JSON.parse(read(ROOT, "mcp_config.json"));
-    const cfgEager = mcpCfg.mcpServers?.["codex-swarm"]?.eager_tools || mcpCfg.tools || [];
-    if (Array.isArray(cfgEager) && cfgEager.length) assert.deepEqual([...cfgEager].sort(), modelTools.map((x) => x.name).sort());
+    const cfgEager = Object.entries(mcpCfg.mcpServers?.swarm?.tools || {}).filter(([, v]) => v?.eager).map(([k]) => k);
+    assert.deepEqual([...cfgEager].sort(), modelTools.map((x) => x.name).sort());
+    for (const reserved of ["swarm", "post_message", "read_board", "swarm_wait"]) {
+      assert.equal(cfgEager.includes(reserved), false, `MCP tool name "${reserved}" must not collide with built-in native swarm tools`);
+    }
 
     // Content-Length framing: initialize, resources/list, resources/read, -32002 unknown URI, tools/list
     const cl = new McpStdioClient(dataDir, "content-length");
@@ -742,36 +745,37 @@ describe("9. MCP stdio E2E: NDJSON & Content-Length framing, resources, tools, s
     assert.equal((await cl.request("tools/list")).result.tools.length, 10);
     await cl.close();
 
-    // NDJSON framing: event-driven swarm_wait + swarm_dashboard < 1 MiB + app_* tools
+    // NDJSON framing: event-driven codex_swarm_wait + codex_swarm_dashboard < 1 MiB + app_* tools
     const nd = new McpStdioClient(dataDir, "ndjson");
     t.after(() => nd.close());
     const call = (name, args = {}) => nd.request("tools/call", { name, arguments: args });
     assert.equal((await nd.request("initialize", { protocolVersion: "2025-11-25" })).result.protocolVersion, "2025-11-25");
-    assert.equal((await call("swarm", { action: "title", title: "MCP E2E", cwd: tmp })).result.isError, false);
-    assert.equal((await call("swarm", { action: "add", name: "fast-w", brief: '[[DELAY:140]] [[TOOL:post_message:{"text":"@coordinator [done] woke promptly"}]]' })).result.isError, false);
+    assert.equal((await call("codex_swarm", { action: "title", title: "MCP E2E", cwd: tmp })).result.isError, false);
+    assert.equal((await call("codex_swarm", { action: "add", name: "fast-w", brief: '[[DELAY:140]] [[TOOL:post_message:{"text":"@coordinator [done] woke promptly"}]]' })).result.isError, false);
 
     const t0 = performance.now();
-    const waitRes = await call("swarm_wait", { since: 1, mentions_only: true, timeoutSec: 30 });
+    const waitRes = await call("codex_swarm_wait", { since: 1, mentions_only: true, timeoutSec: 30 });
     const elapsedMs = performance.now() - t0;
     assert.equal(waitRes.result.isError, false);
     assert.match(waitRes.result.content[0].text, /WOKE.*woke promptly/s);
-    assert.ok(elapsedMs < 3_000, `swarm_wait took ${elapsedMs.toFixed(0)}ms`);
+    assert.ok(elapsedMs < 3_000, `codex_swarm_wait took ${elapsedMs.toFixed(0)}ms`);
 
-    const dash = (await call("swarm_dashboard")).result;
+    const dash = (await call("codex_swarm_dashboard")).result;
     assert.deepEqual([dash.isError, dash.structuredContent.schemaVersion], [false, 5]);
     assert.ok(Buffer.byteLength(JSON.stringify(dash.structuredContent), "utf8") < 1024 * 1024);
     assert.equal((await call("app_read_worker", { name: "fast-w" })).result.structuredContent.member.name, "fast-w");
     assert.equal((await call("app_set_tier", { tier: "pro100" })).result.structuredContent.quotaTier.id, "pro100");
     await nd.close();
 
-    // --cli mode exits cleanly and persists state
+    // --cli mode exits cleanly and persists state (both canonical names and short aliases)
     const cli = (...args) => execFileSync(process.execPath, [MCP_SERVER, "--data-dir", dataDir, "--cli", ...args], { encoding: "utf8", timeout: 5_000 });
     assert.match(cli("set_tier", "plus"), /Quota tier: plus \(cap 4\)/);
-    const cliStatus = cli("swarm", '{"action":"status","listAll":true}');
+    const cliStatus = cli("codex_swarm", '{"action":"status","listAll":true}');
     assert.ok(cliStatus.includes("Tier: plus | Slots: 0/4") && cliStatus.includes("MCP E2E"));
+    assert.ok(cli("swarm", '{"action":"status","listAll":true}').includes("MCP E2E"));
 
     const rt = makeRuntime(t, dataDir);
     assert.equal(buildDashboardState(rt).quotaTier.id, "plus");
-    assert.match(await executeTool(rt, "read_board", { status: true }), /@fast-w/);
+    assert.match(await executeTool(rt, "codex_read_board", { status: true }), /@fast-w/);
   });
 });

@@ -27,7 +27,7 @@ const toolDef = (name, description, properties, required, extra) => ({
 
 export const TOOLS = [
   toolDef(
-    "swarm",
+    "codex_swarm",
     "Manage a zero-DAG Codex swarm: title, status (roster/slots or listAll), models, add (worker, n/tasks, or fork; workspace 'inherit' defaults sandbox 'read-only', 'worktree'/'share' defaults 'workspace-write'), model (hot-swap), channel (create/subscribe/unsubscribe/list/archive), kill (permanent + worktree/thread cleanup), merge_check, integrate, set_tier.",
     {
       action: { type: "string", enum: ["title", "status", "models", "add", "model", "channel", "kill", "merge_check", "integrate", "set_tier"] },
@@ -42,22 +42,22 @@ export const TOOLS = [
     ["action"]
   ),
   toolDef(
-    "post_message",
-    "Post to the shared board. Tag @name, @group, @#channel, or @all to wake recipients (turn/steer if busy, fresh turn/start if idle). Post '[done] <summary>' without '@' to mark swarm complete.",
+    "codex_post_message",
+    "Post to the shared Codex swarm board. Tag @name, @group, @#channel, or @all to wake recipients (turn/steer if busy, fresh turn/start if idle). Post '[done] <summary>' without '@' to mark swarm complete.",
     { swarmId: S, text: S, channel: S }, ["text"]
   ),
   toolDef(
-    "read_board",
-    "Read board messages oldest-first (by since, seqs, or latest limit), or set status=true for the live member cursor table (state, parked_on, read_seq, last_post_seq).",
+    "codex_read_board",
+    "Read Codex swarm board messages oldest-first (by since, seqs, or latest limit), or set status=true for the live member cursor table (state, parked_on, read_seq, last_post_seq).",
     { swarmId: S, since: I(0), seqs: { type: "array", items: I(1) }, limit: I(1, 200), channel: S, status: B }
   ),
   toolDef(
-    "swarm_wait",
-    "Event-driven zero-polling sleep until a matching board message arrives after `since` (default mentions_only=true). Returns matching messages immediately on wake.",
+    "codex_swarm_wait",
+    "Event-driven zero-polling sleep until a matching Codex swarm board message arrives after `since` (default mentions_only=true). Returns matching messages immediately on wake.",
     { swarmId: S, since: I(0), mentions_only: B, timeoutSec: I(1, 145) }, ["since"]
   ),
   toolDef(
-    "swarm_dashboard",
+    "codex_swarm_dashboard",
     "Open or refresh the lightweight Codex Swarm live dashboard in Antigravity's side pane or sidebar (Overview, Channels/Board, Member Cursor Table, live worker activity).",
     { swarmId: S }, null,
     {
@@ -229,12 +229,15 @@ async function handleSwarmTool(runtime, args) {
 
 export async function executeTool(runtime, name, args = {}, { allowLongWait = false } = {}) {
   switch (name) {
+    case "codex_swarm":
     case "swarm": return handleSwarmTool(runtime, args);
+    case "codex_post_message":
     case "post_message": {
       const res = runtime.postMessage(args.swarmId, { agent: "coordinator", channel: args.channel, text: args.text });
       const notes = [res.woken.length && `woken=${res.woken.join(",")}`, res.steered.length && `steered=${res.steered.join(",")}`, res.queued.length && `queued=${res.queued.join(",")}`].filter(Boolean).join(" ");
       return `Posted #${res.post.seq} in #${res.post.channel} (${res.swarmId})${notes ? ` | ${notes}` : ""}`;
     }
+    case "codex_read_board":
     case "read_board": {
       const res = runtime.readBoard(args.swarmId, { ...args, viewer: "coordinator" });
       if (args.status) {
@@ -242,11 +245,13 @@ export async function executeTool(runtime, name, args = {}, { allowLongWait = fa
       }
       return [`Board (${res.swarmId}) | head=#${res.head} | showing ${res.messages.length} post(s)${res.hasMore ? " (more available)" : ""}:`, ...(res.messages.length ? formatPosts(res.messages) : ["(no matching posts)"])].join("\n");
     }
+    case "codex_swarm_wait":
     case "swarm_wait": {
       const res = await runtime.waitForBoard(args.swarmId, { ...args, maxTimeoutSec: allowLongWait ? 3600 : 145 });
       const working = res.status.members.filter((m) => m.role !== "coordinator" && m.state === "working").map((m) => m.name);
-      return [`swarm_wait ${res.timedOut ? "TIMED OUT" : `WOKE (${res.messages.length} new)`} | swarm=${res.swarmId} head=#${res.head} | working=[${working.join(",")}]`, ...(res.messages.length ? formatPosts(res.messages) : ["(no new matching posts)"])].join("\n");
+      return [`codex_swarm_wait ${res.timedOut ? "TIMED OUT" : `WOKE (${res.messages.length} new)`} | swarm=${res.swarmId} head=#${res.head} | working=[${working.join(",")}]`, ...(res.messages.length ? formatPosts(res.messages) : ["(no new matching posts)"])].join("\n");
     }
+    case "codex_swarm_dashboard":
     case "swarm_dashboard": {
       const state = buildDashboardState(runtime, { swarmId: args.swarmId }), cur = state.currentSwarm;
       const lines = [`Codex Swarm Dashboard — slots ${state.slots.active}/${state.slots.max} (queued=${state.slots.queued}, tier=${state.quotaTier.id})`];
@@ -374,7 +379,7 @@ export function startMcpServer(dataDir) {
 async function runCli(dataDir, argv) {
   const cmd = argv[0];
   if (!cmd || cmd === "--help" || cmd === "-h") {
-    console.log("codex-swarm v0.5.0 CLI\nUsage: node server/mcp-server.mjs [--data-dir <dir>] --cli <swarm|post_message|read_board|swarm_wait|swarm_dashboard|set_tier> [<json> | --stdin | --file <path>]");
+    console.log("codex-swarm v0.5.0 CLI\nUsage: node server/mcp-server.mjs [--data-dir <dir>] --cli <codex_swarm|codex_post_message|codex_read_board|codex_swarm_wait|codex_swarm_dashboard|set_tier> [<json> | --stdin | --file <path>]");
     return;
   }
   const rest = argv.slice(1);
@@ -386,7 +391,7 @@ async function runCli(dataDir, argv) {
 
   const runtime = new SwarmRuntime(dataDir, { cliMode: true });
   try {
-    const toolName = cmd === "set_tier" ? "swarm" : cmd;
+    const toolName = cmd === "set_tier" ? "codex_swarm" : cmd;
     const toolArgs = cmd === "set_tier" ? { action: "set_tier", tier: parsed.tier } : parsed;
     const out = await executeTool(runtime, toolName, toolArgs, { allowLongWait: true });
     console.log(typeof out === "string" ? out : out.text);

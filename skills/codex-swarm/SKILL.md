@@ -9,21 +9,21 @@ A Codex swarm runs local Codex threads inside one persistent `codex app-server` 
 
 | Tool | Purpose |
 | --- | --- |
-| `swarm` | `title`, `status`, `models`, `add`, `model`, `channel`, `kill`, `merge_check`, `integrate`, `set_tier` |
-| `post_message` | Post to the board (`text`, optional `channel`, `swarmId`) |
-| `read_board` | Read posts (`since`, `seqs`, `limit`, `channel`) or the cursor table (`status: true`) |
-| `swarm_wait` | Event-driven wait (`since`, `mentions_only`, `timeoutSec` up to 145s over MCP) |
-| `swarm_dashboard` | Open or refresh the live Overview / Board / Members pane (`swarmId?`) |
+| `codex_swarm` | `title`, `status`, `models`, `add`, `model`, `channel`, `kill`, `merge_check`, `integrate`, `set_tier` |
+| `codex_post_message` | Post to the board (`text`, optional `channel`, `swarmId`) |
+| `codex_read_board` | Read posts (`since`, `seqs`, `limit`, `channel`) or the cursor table (`status: true`) |
+| `codex_swarm_wait` | Event-driven wait (`since`, `mentions_only`, `timeoutSec` up to 145s over MCP) |
+| `codex_swarm_dashboard` | Open or refresh the live Overview / Board / Members pane (`swarmId?`) |
 
 ## Your role and sizing
 
 Own the outcome: split the work, brief it, judge results, and integrate them. Do tiny, sequential, or tightly coupled edits yourself when that beats briefing a cold worker. Hand out genuinely independent pieces in parallel, keep your turns short while workers run, and skip read-only scouting waves unless you need their findings to decide the split.
 
-Check `swarm{action:"status"}` before dispatching. Global capacity comes from the active quota tier (`plus`: 4, `pro100`: 12, `pro200`: 20, `pro500`: 24, `unlimited`: 24) or `CODEX_SWARM_MAX_CONCURRENT`; excess turns wait in the global FIFO slot pool. Switch tiers via `swarm{action:"set_tier", tier}`, the dashboard, `--cli set_tier`, or `CODEX_SWARM_TIER`.
+Check `codex_swarm{action:"status"}` before dispatching. Global capacity comes from the active quota tier (`plus`: 4, `pro100`: 12, `pro200`: 20, `pro500`: 24, `unlimited`: 24) or `CODEX_SWARM_MAX_CONCURRENT`; excess turns wait in the global FIFO slot pool. Switch tiers via `codex_swarm{action:"set_tier", tier}`, the dashboard, `--cli set_tier`, or `CODEX_SWARM_TIER`.
 
 ## Start the swarm
 
-1. Name the swarm: `swarm{action:"title", title:"Parser rewrite", cwd:"<abs-repo-path>"}` (pass `newSwarm: true` for a fresh swarm; pass `swarmId` when working with multiple swarms).
+1. Name the swarm: `codex_swarm{action:"title", title:"Parser rewrite", cwd:"<abs-repo-path>"}` (pass `newSwarm: true` for a fresh swarm; pass `swarmId` when working with multiple swarms).
 2. Add workers named for their job (`parser`, `verifier`, `docs` — never `agent-1`; lowercase `a-z0-9_-`, max 24 chars; `all`, `coordinator`, `system`, `monitor`, `coordinator-*` are reserved):
 
 ```json
@@ -37,9 +37,9 @@ Check `swarm{action:"status"}` before dispatching. Global capacity comes from th
 
 - Pass `tasks` (distinct slices) or `n` (homogeneous copies, up to 24) to spawn `<name>-1`..`<name>-<k>` in one call. `@<name>` and `kill{name:"<name>"}` target the whole group.
 - Every brief is public (`@<name> <brief>` is posted to the board) and is everything a fresh worker sees. State owned files, off-limits files, checks to run, and who to `@mention` on completion.
-- Omit `model` to inherit `~/.codex/config.toml` unless the user asks for another model (`swarm{action:"models"}` lists available models and best-effort rate limits). Pass `effort` (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`) when depth matters.
+- Omit `model` to inherit `~/.codex/config.toml` unless the user asks for another model (`codex_swarm{action:"models"}` lists available models and best-effort rate limits). Pass `effort` (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`) when depth matters.
 - Pass `fork: "<worker>"` on `add` to branch a new Codex thread from a `waiting` or `stopped` worker in the same swarm, keeping its conversation history and `dynamicTools` (`fork: "coordinator"` is unsupported).
-- Open `swarm_dashboard({ swarmId })` after dispatch. To show goal and outcome cards in Overview, write `<dataDir>/swarms/<swarmId>/plan.json`:
+- Open `codex_swarm_dashboard({ swarmId })` after dispatch. To show goal and outcome cards in Overview, write `<dataDir>/swarms/<swarmId>/plan.json`:
 
 ```json
 {
@@ -56,14 +56,14 @@ Never put status or blockers in `plan.json` — the dashboard derives them live 
 - `workspace: "inherit"` (default) defaults `sandbox` to `"read-only"` — right for readers, verifiers, and auditors. Pass `sandbox: "workspace-write"` when editing disjoint files directly in `inherit` without shared build/VCS locks.
 - `workspace: "worktree"` (alias `"share"`) creates a managed Git checkout at `HEAD` (`swarm/<shortId>/<name>`) and defaults `sandbox` to `"workspace-write"`. Use it whenever 2+ parallel authors touch overlapping files or locked builds/VCS (`cargo`, `bazel`, `git`).
 - `kill` permanently deletes managed worktrees. Before killing authors, wait until they are `waiting` or `stopped`:
-  1. Run `swarm{action:"merge_check"}` (read-only pairwise check across committed, staged, unstaged, and untracked paths).
-  2. Preview with `swarm{action:"integrate", dryRun: true}`, then apply with `swarm{action:"integrate"}`.
+  1. Run `codex_swarm{action:"merge_check"}` (read-only pairwise check across committed, staged, unstaged, and untracked paths).
+  2. Preview with `codex_swarm{action:"integrate", dryRun: true}`, then apply with `codex_swarm{action:"integrate"}`.
   3. Default `strategy: "patch"` applies tracked binary diffs and untracked files with pre-flight conflict checks (writing nothing on conflict). `strategy: "merge"` merges clean committed branches via `git merge --no-ff`.
   4. Run combined cross-slice tests in the integrated repository.
 
 ## Board, channels, and addressing
 
-Worker states in `swarm{action:"status"}` and `read_board{status:true}`:
+Worker states in `codex_swarm{action:"status"}` and `codex_read_board{status:true}`:
 - `waiting`: asleep on the board, costing nothing until mentioned.
 - `working`: running a turn.
 - `stopped`: unloaded after a restart; a post naming it resumes its Codex thread.
@@ -79,9 +79,9 @@ Addressing rules:
 
 Channels:
 - Everyone is in `main`; coordinator sees all channels. With 8+ workers or 2+ independent areas, create area channels:
-  `swarm{action:"channel", op:"create", channel:"parser", topic:"lexer and parser"}`
+  `codex_swarm{action:"channel", op:"create", channel:"parser", topic:"lexer and parser"}`
 - Add workers with `channels: ["parser"]`; their brief and default posts go to their first non-`main` channel. Keep `main` for cross-area asks and final results.
-- Manage membership with `op: "list" | "subscribe" | "unsubscribe" | "archive"`. Use `read_board{channel:"*"}` to read all channels.
+- Manage membership with `op: "list" | "subscribe" | "unsubscribe" | "archive"`. Use `codex_read_board{channel:"*"}` to read all channels.
 
 Worker `dynamicTools` and auto-post fallback:
 - Every worker has in-process `post_message`, `read_board`, and scoped `swarm` (`status`, `models`, `add` helpers without sandbox escalation, `model`/`kill` self or owned helpers, scoped `channel`).
@@ -91,14 +91,14 @@ Worker `dynamicTools` and auto-post fallback:
 ## Verifiers, waiting, recovery, and shutdown
 
 - Add a read-only verifier when changes need independent checks across slices. A verifier inspects diffs and tests, posts cited defects to owning `@name`s, never edits product files, and re-runs the full suite after fixes.
-- Park with `swarm_wait{since: <last seq you read>}` (not the board head) instead of polling `read_board`. Default `mentions_only: true` wakes on mentions; `false` wakes on any post.
-- MCP `swarm_wait` caps at 145s. For longer runs, start one background CLI watcher (up to 3600s, same `CODEX_SWARM_DATA_DIR`):
+- Park with `codex_swarm_wait{since: <last seq you read>}` (not the board head) instead of polling `codex_read_board`. Default `mentions_only: true` wakes on mentions; `false` wakes on any post.
+- MCP `codex_swarm_wait` caps at 145s. For longer runs, start one background CLI watcher (up to 3600s, same `CODEX_SWARM_DATA_DIR`):
 
 ```bash
-node server/mcp-server.mjs --cli swarm_wait '{"swarmId":"<id>","since":<N>,"timeoutSec":1800}'
+node server/mcp-server.mjs --cli codex_swarm_wait '{"swarmId":"<id>","since":<N>,"timeoutSec":1800}'
 ```
 
 - Transient quota, `429`, `5xx`, and disconnect failures auto-retry with backoff after Codex's internal retries. Non-retryable errors (`404`, `401`, policy, context limit) fail fast and notify `@<addedBy>`.
-- To change models or recover from quota exhaustion, call `swarm{action:"model", name, model, effort, reason}` on a `waiting` or `stopped` worker — it preserves thread history and resumes automatically if its last turn failed or wakeups are pending. Do not `kill` and re-`add` just to switch models.
+- To change models or recover from quota exhaustion, call `codex_swarm{action:"model", name, model, effort, reason}` on a `waiting` or `stopped` worker — it preserves thread history and resumes automatically if its last turn failed or wakeups are pending. Do not `kill` and re-`add` just to switch models.
 - Zero-token stall detector: the server runs a deterministic monitor (`agent: "monitor"` — never add a `monitor` or `narrator` worker). It catches results missing `@coordinator`, unread coordinator posts, unanswered `@mentions` (re-pinging the worker once before escalating), deadlocks, and all-idle swarms. Do not reply to `monitor`; act on the cited `#seq`s.
 - Close out by posting `[done] <summary>` with no `@mentions` so the swarm records `doneAt` and the stall detector goes dormant. Kill finished workers to remove worktrees and delete Codex threads (forked children are deleted before parents automatically).
