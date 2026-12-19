@@ -18,9 +18,9 @@ A Codex swarm runs local Codex threads inside one persistent `codex app-server` 
 | `codex_swarm_wait` | Event-driven wait (`since`, `mentions_only`, `timeoutSec` up to 145s over MCP) |
 | `codex_swarm_dashboard` | Open or refresh the live Overview / Board / Members pane (`swarmId?`) |
 
-## Your role: do not do the work
+## Your role as coordinator
 
-Technical work goes to the Codex swarm — code edits, investigations, builds, tests, Docker/Unity verifications, and review fixes all go to Codex workers. Your job as coordinator is to split work, brief workers, judge what comes back, integrate worktrees, and keep the user informed. Keep your own turns short so you stay responsive; only do quick read-only lookups yourself.
+Direct the swarm rather than bypassing it: delegate code edits, investigations, builds, tests, verifications, and review fixes to Codex workers. Your job as coordinator is to split work, brief workers clearly, judge what comes back, integrate worktrees, and keep the user informed. Keep your own turns short so you stay responsive; limit direct host actions to quick read-only lookups.
 
 Check `codex_swarm{action:"status"}` before dispatching. Global capacity comes from the active quota tier (`plus`: 4, `pro100`: 12, `pro200`: 20, `pro500`: 24, `unlimited`: 24) or `CODEX_SWARM_MAX_CONCURRENT`; excess turns wait in the global FIFO slot pool. Switch tiers via `codex_swarm{action:"set_tier", tier}`, the dashboard, `--cli set_tier`, or `CODEX_SWARM_TIER`.
 
@@ -57,7 +57,7 @@ Never put status or blockers in `plan.json` — the dashboard derives them live 
 
 - `workspace: "inherit"` (default) defaults `sandbox` to `"read-only"` — right for readers, verifiers, and auditors. Pass `sandbox: "workspace-write"` when editing disjoint files directly in `inherit` without shared build/VCS locks.
 - `workspace: "worktree"` (alias `"share"`) creates a managed Git checkout at `HEAD` (`swarm/<shortId>/<name>`) and defaults `sandbox` to `"workspace-write"`. Use it whenever 2+ parallel authors touch overlapping files or locked builds/VCS (`cargo`, `bazel`, `git`).
-- `sandbox: "danger-full-access"`: macOS `workspace-write` blocks host Unix sockets (e.g. Docker/OrbStack, Unity UPM) and network access with `EPERM`. Never fall back to running builds or verifications yourself on the host — spawn a dedicated verification worker in the swarm with `sandbox: "danger-full-access"` so all execution stays delegated and visible in the dashboard.
+- `sandbox: "danger-full-access"`: when a worker's build or verification genuinely requires host IPC sockets, local daemons, or network access blocked by `workspace-write` (`EPERM`), assign it to a dedicated worker with `sandbox: "danger-full-access"` instead of bypassing the swarm on the host.
 - `kill` permanently deletes managed worktrees. Before killing authors, wait until they are `waiting` or `stopped`:
   1. Run `codex_swarm_ops{action:"merge_check"}` (read-only pairwise check across committed, staged, unstaged, and untracked paths).
   2. Preview with `codex_swarm_ops{action:"integrate", dryRun: true}`, then apply with `codex_swarm_ops{action:"integrate"}`.
