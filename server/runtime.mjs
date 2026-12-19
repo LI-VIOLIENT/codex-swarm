@@ -278,24 +278,28 @@ export class SwarmRuntime {
     return { swarmId: session.swarmId, channel: postChannel, members: created, briefSeqs: briefPosts.map((p) => p.seq) };
   }
 
-  switchModel(swarmId, caller, { name, model = null, effort, reason }) {
+  switchModel(swarmId, caller, { name, model, effort, reason }) {
     const session = this.board.resolveSwarm(swarmId);
-    assert(effort == null || EFFORT_LEVELS.has(effort), `Invalid effort "${effort}".`);
+    assert(effort == null || effort === "" || EFFORT_LEVELS.has(effort), `Invalid effort "${effort}".`);
     const targetName = name || (caller !== "coordinator" ? caller : null);
     assert(targetName, "name is required for action='model'.");
     const targets = this._resolveTargets(session, caller, targetName, { allowSelf: true });
     for (const m of targets) assert((m.state !== "working" && !m.retrying) || m.name === caller, `Cannot switch model of @${m.name} while it is ${m.retrying ? "retrying" : "working"}.`);
-    const normalized = model != null ? this._normModel(model) : null;
+    const hasModel = model !== undefined;
+    const normalized = hasModel ? (model ? this._normModel(model) : null) : undefined;
     for (const m of targets) {
       const hadError = Boolean(m.lastError), ws = this._ws(session.swarmId, m.name);
-      this.board.updateMember(session.swarmId, m.name, { model: normalized, lastError: null, ...(effort !== undefined ? { effort: effort || null } : {}) });
+      const patch = { lastError: null, ...(hasModel ? { model: normalized } : {}), ...(effort !== undefined ? { effort: effort || null } : {}) };
+      this.board.updateMember(session.swarmId, m.name, patch);
       ws.modelReset = true;
       if (m.name !== caller && (hadError || ws.wakeups.size > 0)) {
-        ws.initialPrompt = `[System] Model switched to ${normalized || "default"}${reason ? ` (${reason})` : ""}. Resume your unfinished work from where you left off.`;
+        const nextM = hasModel ? normalized : m.model;
+        const nextE = effort !== undefined ? (effort || null) : m.effort;
+        ws.initialPrompt = `[System] Model config updated (${nextM || "default"}${nextE ? `/${nextE}` : ""})${reason ? ` (${reason})` : ""}. Resume your unfinished work from where you left off.`;
         this._scheduleWorker(session.swarmId, m.name);
       }
     }
-    return { swarmId: session.swarmId, updated: targets.map((m) => m.name), model: normalized, effort: effort ?? null };
+    return { swarmId: session.swarmId, updated: targets.map((m) => m.name), model: hasModel ? normalized : undefined, effort: effort !== undefined ? (effort || null) : undefined };
   }
 
   async _interruptActive(swarmId, m) {
@@ -332,6 +336,21 @@ export class SwarmRuntime {
     }
     for (const k of killed) orphans.delete(k);
     return { swarmId: session.swarmId, killed, orphanedHelpers: [...orphans] };
+  }
+
+  async deleteSwarm(swarmId) {
+    const session = this.board.resolveSwarm(swarmId);
+    const id = session.swarmId;
+    const timer = this.stallTimers.get(id);
+    if (timer) clearInterval(timer);
+    this.stallTimers.delete(id);
+    this.stallState.delete(id);
+    const liveWorkers = Object.values(session.members).filter((m) => m.role !== "coordinator" && !m.killed);
+    if (liveWorkers.length) await this.killWorkers(id, "coordinator", { name: "all" });
+    for (const key of [...this.workers.keys()]) if (key.startsWith(`${id}:`)) this.workers.delete(key);
+    for (const [tid, ref] of [...this.threadIndex.entries()]) if (ref.swarmId === id) this.threadIndex.delete(tid);
+    try { fs.rmSync(path.join(this.dataDir, "worktrees", id), { recursive: true, force: true }); } catch {}
+    return this.board.deleteSwarm(id);
   }
 
   async _tryDeleteThreadTree(swarmId, member) {

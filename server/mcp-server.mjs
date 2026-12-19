@@ -28,9 +28,9 @@ const toolDef = (name, description, properties, required, extra) => ({
 export const TOOLS = [
   toolDef(
     "codex_swarm",
-    "Manage a Codex swarm session: title (create/rename with cwd, defaultModel, defaultEffort, tier), status (roster/slots or listAll), models (list models/rate limits), or set_tier (plus|pro100|pro200|pro500|unlimited).",
+    "Manage a Codex swarm session: title (create/rename with cwd, defaultModel, defaultEffort, tier), status (roster/slots or listAll), models (list models/rate limits), set_tier (plus|pro100|pro200|pro500|unlimited), or delete (remove an old swarm and its worktrees/threads).",
     {
-      action: { type: "string", enum: ["title", "status", "models", "set_tier"] },
+      action: { type: "string", enum: ["title", "status", "models", "set_tier", "delete"] },
       swarmId: S, title: S, cwd: S, newSwarm: B, defaultModel: S, defaultEffort: S, tier: S, listAll: B, all: B,
     },
     ["action"]
@@ -101,6 +101,7 @@ export const TOOLS = [
     name: S, model: { type: ["string", "null"] }, effort: { type: ["string", "null"] },
   }, ["action", "name"], { _meta: APP_ONLY }),
   toolDef("app_set_tier", "Update global concurrency quota tier from the dashboard UI (app-only).", { tier: QUOTA_TIER }, ["tier"], { _meta: APP_ONLY }),
+  toolDef("app_delete_swarm", "Delete a swarm session and clean up its workers/worktrees from the dashboard UI (app-only).", { swarmId: S }, ["swarmId"], { _meta: APP_ONLY }),
 ];
 
 export function resolveDataDir(explicitDir) {
@@ -242,6 +243,10 @@ async function handleSwarmTool(runtime, args) {
       const note = res.quotaTier.source === "env" ? ` (saved ${res.quotaTier.savedTier}; CODEX_SWARM_TIER env active)` : "";
       return `Quota tier: ${res.quotaTier.id} (cap ${res.maxConcurrent})${note}`;
     }
+    case "delete": {
+      const res = await runtime.deleteSwarm(args.swarmId);
+      return `Deleted swarm ${res.deleted}${res.nextActiveSwarmId ? ` (active -> ${res.nextActiveSwarmId})` : " (no swarms remaining)"}`;
+    }
     default:
       throw new Error(`Unsupported swarm action "${args.action}".`);
   }
@@ -322,6 +327,10 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
     case "app_set_tier": {
       const res = runtime.setTier(args.tier);
       return { text: `Quota tier: ${res.quotaTier.id} (cap ${res.maxConcurrent})`, structuredContent: res };
+    }
+    case "app_delete_swarm": {
+      const res = await runtime.deleteSwarm(args.swarmId);
+      return { text: `Deleted swarm ${res.deleted}`, structuredContent: res };
     }
     default:
       throw new Error(`Unknown tool "${name}".`);

@@ -723,7 +723,7 @@ describe("9. MCP stdio E2E: NDJSON & Content-Length framing, resources, tools, s
 
     const modelTools = TOOLS.filter((tool) => !tool._meta?.ui?.visibility?.includes("app"));
     const appTools = TOOLS.filter((tool) => tool._meta?.ui?.visibility?.includes("app"));
-    assert.deepEqual([modelTools.length, appTools.length], [8, 5]);
+    assert.deepEqual([modelTools.length, appTools.length], [8, 6]);
     const mcpCfg = JSON.parse(read(ROOT, "mcp_config.json"));
     assert.equal(mcpCfg.mcpServers?.swarm?.command, "node");
     const modelNames = modelTools.map((x) => x.name);
@@ -742,7 +742,7 @@ describe("9. MCP stdio E2E: NDJSON & Content-Length framing, resources, tools, s
     assert.deepEqual([resList.result.resources[0].uri, resList.result.resources[0].mimeType, resRead.result.contents[0].mimeType], [APP_URI, APP_MIME_TYPE, APP_MIME_TYPE]);
     assert.match(resRead.result.contents[0].text, /^<!doctype html>/i);
     assert.equal((await cl.request("resources/read", { uri: "ui://codex-swarm/missing.html" })).error.code, -32002);
-    assert.equal((await cl.request("tools/list")).result.tools.length, 13);
+    assert.equal((await cl.request("tools/list")).result.tools.length, 14);
     await cl.close();
 
     // NDJSON framing: event-driven codex_swarm_wait + codex_swarm_dashboard < 1 MiB + app_* tools
@@ -764,7 +764,19 @@ describe("9. MCP stdio E2E: NDJSON & Content-Length framing, resources, tools, s
     assert.deepEqual([dash.isError, dash.structuredContent.schemaVersion], [false, 5]);
     assert.ok(Buffer.byteLength(JSON.stringify(dash.structuredContent), "utf8") < 1024 * 1024);
     assert.equal((await call("app_read_worker", { name: "fast-w" })).result.structuredContent.member.name, "fast-w");
+    for (let i = 0; i < 30; i++) {
+      const st = (await call("app_read_worker", { name: "fast-w" })).result.structuredContent.member.state;
+      if (st === "waiting") break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    const effRes = (await call("app_worker_action", { action: "model", name: "fast-w", effort: "high" })).result;
+    assert.equal(effRes.isError, false);
+    assert.equal((await call("app_read_worker", { name: "fast-w" })).result.structuredContent.member.effort, "high");
     assert.equal((await call("app_set_tier", { tier: "pro100" })).result.structuredContent.quotaTier.id, "pro100");
+    const delSwarm = (await call("codex_swarm", { action: "title", title: "Temp Delete", cwd: tmp, newSwarm: true })).result;
+    assert.equal(delSwarm.isError, false);
+    const delId = delSwarm.content[0].text.match(/\((sw-[a-f0-9]+)\)/)?.[1];
+    assert.equal((await call("app_delete_swarm", { swarmId: delId })).result.structuredContent.deleted, delId);
     await nd.close();
 
     // --cli mode exits cleanly and persists state (both canonical names and short aliases)

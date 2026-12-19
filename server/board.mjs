@@ -176,6 +176,21 @@ export class BoardStore extends EventEmitter {
     return swarmId;
   }
 
+  deleteSwarm(swarmId) {
+    const session = this.resolveSwarm(swarmId);
+    const id = session.swarmId;
+    this.sessions.delete(id);
+    try { fs.rmSync(session.dir, { recursive: true, force: true }); } catch {}
+    if (this.activeSwarmId === id) {
+      const next = this.getActiveSwarmId();
+      this.activeSwarmId = next;
+      if (next) writeJsonAtomic(this.activeFile, { swarmId: next, updatedAt: nowIso() });
+      else try { fs.rmSync(this.activeFile, { force: true }); } catch {}
+    }
+    this.emit("swarm", { action: "deleted", swarmId: id });
+    return { deleted: id, nextActiveSwarmId: this.getActiveSwarmId() };
+  }
+
   listSwarms() {
     const activeId = this.getActiveSwarmId();
     return [...this.sessions.values()].sort((a, b) => (b.meta.updatedAt || "").localeCompare(a.meta.updatedAt || "")).map((s) => {
