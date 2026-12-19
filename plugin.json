@@ -1,7 +1,7 @@
 {
   "name": "codex-swarm",
   "displayName": "Codex Swarm",
-  "version": "0.4.0",
+  "version": "0.5.7",
   "author": {
     "name": "LI-VIOLIENT",
     "url": "https://github.com/LI-VIOLIENT"
@@ -11,11 +11,11 @@
     "type": "git",
     "url": "https://github.com/LI-VIOLIENT/codex-swarm"
   },
-  "description": "Run parallel-first swarms of local OpenAI Codex CLI workers in Antigravity with deep role presets, automated quality gates, independent review, automatic retries, managed Git worktrees, lossless handoffs and a live fleet dashboard for up to 24 concurrent workers.",
+  "description": "Zero-DAG native-swarm orchestration for local Codex CLI workers over a persistent codex app-server v2 process, with a #seq board, channels, live dynamicTools, thread forking, model hot-swap, zero-token stall detection, managed Git worktrees, quota tiers, and a live dashboard.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Spawn a 3-worker Codex swarm to audit, review, and suggest fixes for this codebase",
-    "Have a Codex reviewer inspect my uncommitted git changes and report back",
-    "Run parallel Codex workers in isolated worktrees to implement and test two features"
+    "Run a Codex swarm with parallel investigators and a verifier on the board to audit this repository",
+    "Have a read-only Codex verifier review my uncommitted git changes and report concrete fixes",
+    "Run parallel Codex authors in managed worktrees to implement two features, check overlaps, and integrate"
   ]
 }

@@ -1,35 +1,22 @@
-# Codex Swarm v0.4 · Parallel-First & Quality-Gated
+# Codex Swarm v0.5
 
-For Codex delegation, second opinions, reviews or parallel agents, use the `codex-swarm` MCP tools and skill.
+For Codex delegation, independent verification, or parallel work, use the `codex-swarm` MCP tools (`codex_swarm`, `codex_worker_add`, `codex_worker_control`, `codex_swarm_ops`, `codex_post_message`, `codex_read_board`, `codex_swarm_wait`, `codex_swarm_dashboard`) and load the `codex-swarm` skill for multi-worker runs.
 
-- **Adapt to active quota tier** from `swarm_status`. Check free global slots before each wave.
-  `plus` (4 slots) uses 1–4 workers at `medium`. `pro100` (12) uses 2–8 at `medium`, selectively `high`.
-  On both, avoid oversized batches and heavy multi-round Best-of-N, even when queuing is available.
-  `pro200` (20) uses 4–16 at `high` + `deep`. `pro500` (24) uses 6–20 at `high` to `xhigh`.
-  `unlimited` (24) runs all independent slices in parallel. Use `xhigh` and Best-of-N for hard decisions.
-  Pass the chosen `quotaTier` to `swarm_create` to inherit effort, quality and pipeline defaults.
-- **Dispatch independent ready slices together within budget.** Define dependencies, checks and owners first.
-  Use one worker for an atomic task, `tasks` for distinct slices and `n` for independent alternatives.
-  Pass explicit `swarmId` after `swarm_create` and optionally bind `contextId` per chat.
-  Use `queueIfBusy: true` on `swarm_spawn` for overflow and `maxParallel` to bound one pipeline.
-- **Set depth explicitly.** Honor user overrides. Prefer `model: "auto/gpt-6.3-astra"` (routing group).
-  Match `reasoningEffort` and `qualityProfile` to the tier. Reserve `exhaustive` for critical decisions.
-  Select `preset` from `research`, `architect`, `implement`, `audit`, `judge`, `default`.
-- **Isolate writes.** Use `sandbox: "read-only"` for readers, critics and judges, `"workspace-write"` for authors.
-  With 2+ concurrent authors in one Git repo, every author must use `worktree: true` (managed), even on disjoint files.
-  Serialize writes if isolation is unavailable. Assign one integrator. When authors stop, check for overlapping paths
-  with `swarm_artifact({ swarmId, action: "merge_check" })`. This read-only check never merges. Test the integrated result.
-- **Gate material changes.** Use `swarm_pipeline` with `dependsOn` and `inheritReports: true` for dependencies.
-  Give the author a deterministic `verifyCmd` argv array. Assign a separate read-only `exec` critic with `reviewOf`.
-  Inspect the exact checkout and report. Require evidence and one final `VERDICT: PASS` or `VERDICT: REVISE` line.
-  Let the pipeline revise and recheck before release. Never self-approve or bypass a failed gate.
-  For Best-of-N, use `fanOut` with `isolatedContext: true` and a separate `reduce` judge with the same criteria.
-- **Preserve evidence.** Attach full reports via `fromWorkers` or `attachArtifacts`. Pin turns and read complete files.
-  Treat board previews as pointers. Report sources, actual checks, boundary cases and gaps. Redact sensitive values.
-  Reuse `waiting` workers via `swarm_send` for manual follow-ups outside active gate loops.
-- **Monitor without extra model quota & stream batches progressively.** Open `swarm_dashboard` and watch long jobs with background `--cli swarm_wait`.
-  For **2+ parallel workers**, default to **`"mode":"any"`**. It ignores prior completions and groups finishes within `settleMs: 1500`.
-  Report each batch immediately, start ready downstream work and rearm the watcher until all finish.
-  Include `pipelineId` for DAGs and queued spawns. Check heartbeat, progress and queue before intervening.
-  Single-account quota/429, transient 502 and disconnect errors retry automatically with backoff (default 3 retries).
-  Avoid duplicate dispatch. Only create `codex-worker` monitoring subagents on explicit request, using `Model="flash_lite"`.
+## Sizing and workspaces
+- **Direct the swarm rather than bypassing it**: once a Codex swarm is active, delegate code edits, investigations, builds, tests, verifications, and review fixes to Codex workers. As coordinator, focus on splitting work, briefing workers, judging results, integrating worktrees, and reporting to the user.
+- Check `codex_swarm{action:"status"}` for active quota tier slots (`plus`: 4, `pro100`: 12, `pro200`: 20, `pro500`/`unlimited`: 24); switch with `codex_swarm{action:"set_tier", tier}` or the dashboard. Overflow queues in the global FIFO slot pool.
+- Name the swarm (`codex_swarm{action:"title"}`), and assign disjoint file ownership via `codex_worker_add`.
+- Omit `model` to inherit `~/.codex/config.toml` unless the user specifies one.
+- On quota or capacity failures, hot-swap a `waiting`/`stopped` worker with `codex_worker_control{action:"model"}` (preserving history) instead of killing it. Use `fork:"<worker>"` on `codex_worker_add` to branch a worker's warm thread context.
+- Default `workspace:"inherit"` sets `sandbox:"read-only"` (readers, verifiers; pass `sandbox:"workspace-write"` for disjoint-file edits).
+- Use `workspace:"worktree"` (alias `"share"`, defaults `sandbox:"workspace-write"`) when 2+ parallel authors touch overlapping files or locked builds/VCS.
+- When a worker's build or verification requires host IPC sockets, local daemons, or network access blocked by `workspace-write` (`EPERM`), delegate it to a dedicated worker with `sandbox:"danger-full-access"` instead of bypassing the swarm on the host.
+- Land managed worktrees before `kill` (which deletes them permanently): wait until authors are `waiting`/`stopped`, run `codex_swarm_ops{action:"merge_check"}`, preview with `codex_swarm_ops{action:"integrate", dryRun:true}`, then apply `codex_swarm_ops{action:"integrate"}` and run combined tests via a worker.
+
+## Board, waiting, and completion
+- Treat `@name`, `@prefix`, `@#channel`, and `@all` as wakeup doorbells, never CCs. Cite prior posts by `#seq` instead of copy-pasting reports.
+- Split 8+ workers or 2+ independent areas into area channels (`codex_swarm_ops{action:"channel", op:"create"}`) and keep `main` for cross-area asks and final results.
+- Workers collaborate in-process via `dynamicTools` (`post_message`, `read_board`, scoped `swarm`). If a worker finishes a turn in plain text without calling `post_message`, the runtime auto-posts its final answer (`autoPosted: true`, prefixing `@<addedBy> ` when unaddressed).
+- Open `codex_swarm_dashboard` for live visibility. Park with event-driven `codex_swarm_wait{since}` (or one background `--cli codex_swarm_wait` for long runs) rather than polling `codex_read_board`.
+- Act promptly on `@coordinator [stall]` alerts from the zero-token server monitor without replying to `monitor`.
+- When the job is done, post `[done] <summary>` with no `@mentions` via `codex_post_message` so the swarm marks completion and the monitor goes dormant.

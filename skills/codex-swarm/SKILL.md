@@ -1,197 +1,107 @@
 ---
 name: codex-swarm
-description: Use for delegated Codex work in Antigravity, parallel investigation and implementation, independent review, Best-of-N decisions, quality-gated pipelines and live fleet monitoring.
+description: Run zero-DAG Codex CLI swarms in Antigravity over a persistent codex app-server v2 process, coordinating parallel workers through a shared #seq board, channels, live dynamicTools, managed Git worktrees, and a live dashboard.
 ---
 
-# Codex Swarm v0.4.0 orchestration guide
+# Codex Swarm Coordinator Guide
 
-## Adapt to the active quota tier
+A Codex swarm runs local Codex threads inside one persistent `codex app-server` v2 process, collaborating over a shared `#seq` board. You are the coordinator: the user talks to you, and workers talk to you and to each other on the board.
 
-Read `swarm_status({ listAll: true })` before dispatch. Use the active tier and free global slots to size the wave. These are local scheduling profiles. The names describe budgets you choose, without checking account entitlements or remaining tokens.
+| Tool | Purpose |
+| --- | --- |
+| `codex_swarm` | `title`, `status`, `models`, `set_tier` |
+| `codex_worker_add` | Spawn worker(s) (`name`, `brief`, `n`, `tasks`, `fork`, `channels`, `workspace`, `sandbox`, `model`, `effort`) |
+| `codex_worker_control` | `model` (hot-swap preserving history), `kill` (permanent + worktree/thread cleanup) |
+| `codex_swarm_ops` | `channel` (`create`/`subscribe`/`unsubscribe`/`list`/`archive`), `merge_check`, `integrate` |
+| `codex_post_message` | Post to the board (`text`, optional `channel`, `swarmId`) |
+| `codex_read_board` | Read posts (`since`, `seqs`, `limit`, `channel`) or the cursor table (`status: true`) |
+| `codex_swarm_wait` | Event-driven wait (`since`, `mentions_only`, `timeoutSec` up to 145s over MCP) |
+| `codex_swarm_dashboard` | Open or refresh the live Overview / Board / Members pane (`swarmId?`) |
 
-| Profile | `quotaTier` | Slots | Suggested fan-out | Effort | Quality | Verify fixes | Review rounds | Best-of-N | Auto critic |
-| --- | --- | ---: | --- | --- | --- | ---: | ---: | --- | --- |
-| Plus $20 | `plus` | 4 | 1–4 | `medium` | `standard` | 1 | 1 | No | No |
-| Pro $100 | `pro100` | 12 | 2–8 | `medium` | `standard` | 1 | 1 | No | Yes |
-| Pro $200 | `pro200` | 20 | 4–16 | `high` | `deep` | 2 | 2 | Yes | Yes |
-| Pro $500 | `pro500` | 24 | 6–20 | `high` | `deep` | 2 | 2 | Yes | Yes |
-| Unlimited | `unlimited` | 24 | All independent slices up to 24 | `high` | `deep` | 2 | 3 | Yes | Yes |
+## Your role as coordinator
 
-`recommendedFanOut`, `allowBestOfN` and `autoCritic` guide the coordinator. Add a `reviewOf` node explicitly to enforce review. `maxRevisions` counts fixes after failed verification. `maxReviewRounds` includes the initial review, so one round leaves no automatic re-review.
+Direct the swarm rather than bypassing it: delegate code edits, investigations, builds, tests, verifications, and review fixes to Codex workers. Your job as coordinator is to split work, brief workers clearly, judge what comes back, integrate worktrees, and keep the user informed. Keep your own turns short so you stay responsive; limit direct host actions to quick read-only lookups.
 
-- **Plus** — Prefer 1–2 authors and targeted verification, scaling up to 4 slots for clean independent checks. Explicitly gate material changes.
-- **Pro $100** — Split distinct investigations or modules across 2–8 workers (up to 12 slots). Use `high` selectively for difficult work and budget for one critic round. On both lower tiers, avoid oversized batches and repeated Best-of-N, including queued copies.
-- **Pro $200** — Run 4–16 parallel readers and isolated authors (up to 20 slots). Compare a small set of alternatives when the decision warrants it.
-- **Pro $500** — Partition larger jobs across subsystems up to the full 24-slot cap (typically 6–20 per wave). Reserve `xhigh` for design, difficult diagnosis and judging, leaving headroom for critics.
-- **Unlimited** — Launch all ready, independent work up to 24 slots. Use `xhigh` and Best-of-N for difficult decisions. Queue excess work and reduce with an independent judge.
+Check `codex_swarm{action:"status"}` before dispatching. Global capacity comes from the active quota tier (`plus`: 4, `pro100`: 12, `pro200`: 20, `pro500`: 24, `unlimited`: 24) or `CODEX_SWARM_MAX_CONCURRENT`; excess turns wait in the global FIFO slot pool. Switch tiers via `codex_swarm{action:"set_tier", tier}`, the dashboard, `--cli set_tier`, or `CODEX_SWARM_TIER`.
 
-### Select a profile
+## Start the swarm
 
-1. **Dashboard** — Use the top-bar selector beside the concurrency meter. It saves the global profile in `settings.json` in the server data directory.
-2. **CLI** — From the plugin root, run `node server/mcp-server.mjs --cli set_tier '{"tier":"pro200"}'` with the same `CODEX_SWARM_DATA_DIR` as the server.
-3. **Environment** — Set `CODEX_SWARM_TIER=plus` in the MCP server environment. It overrides saved settings. Dashboard and CLI changes are saved for when you remove the variable and restart the server. Without either setting, the global tier is `unlimited`. `CODEX_SWARM_MAX_CONCURRENT` overrides the global slot count separately, up to 24.
-4. **Single swarm** — Pass `swarm_create({ quotaTier: "pro200", title: "Parser reliability", cwd: "<absolute-project-root>" })` to inherit the profile's effort and quality unless explicitly overridden. This leaves global capacity unchanged. Use `maxParallel` to limit a pipeline further.
-
-Match the new swarm's `quotaTier` to the active profile unless a different job budget is requested. The default pipeline width for an explicit swarm tier is the smaller of its slot count and the global limit. Omitting `quotaTier` preserves legacy worker defaults and uses the global tier for gate budgets, with one exception. With no swarm tier and global `unlimited`, verification allows one fix and review allows two rounds by default. Set explicit node limits to override the applicable defaults.
-
-## Plan the first wave
-
-Define the deliverable, acceptance checks, required evidence, dependencies and file ownership. Name one integrator. **Launch independent slices with available inputs together within the tier budget.** Scale the examples below to the available slots.
-
-| Work | First wave | How to finish |
-| --- | --- | --- |
-| One atomic change | 1 author | Check the targeted behavior and one boundary |
-| Repository investigation | 2–6 readers by subsystem | Reconcile findings against source locations |
-| Hard failure | Parallel reproduction, root cause, regression and environment checks | Test the strongest counterexample |
-| Multi-module change | One isolated author per module plus read-only interface review | Check overlaps, integrate once and test across modules |
-| High-risk design | 3–5 independent architects | One judge compares all candidates, then a critic reviews the implementation |
-| Large batch | Queue independent shards | Validate coverage and reconcile duplicates |
-
-Use `swarm_create` once per job. Example MCP arguments below use placeholders. Replace `<absolute-project-root>` with the authorized absolute directory and `<id>` with the returned `swarmId`. Pass that ID explicitly on every subsequent call. Optionally set `contextId` per chat to isolate active swarm selection.
+1. Name the swarm: `codex_swarm{action:"title", title:"Parser rewrite", cwd:"<abs-repo-path>"}` (pass `newSwarm: true` for a fresh swarm; pass `swarmId` when working with multiple swarms).
+2. Add workers via `codex_worker_add` named for their job (`parser`, `verifier`, `docs` — never `agent-1`; lowercase `a-z0-9_-`, max 24 chars; `all`, `coordinator`, `system`, `monitor`, `coordinator-*` are reserved):
 
 ```json
 {
-  "title": "Parser reliability",
-  "goal": "Handle malformed input without changing valid results",
-  "cwd": "<absolute-project-root>",
-  "defaultModel": "auto/gpt-6.3-astra",
-  "quotaTier": "pro200"
+  "name": "parser",
+  "workspace": "worktree",
+  "brief": "You own src/parser.js. Fix empty input without changing tests. Run `node --test test/parser.test.js`, then post `@verifier [done] <summary + test output>`."
 }
 ```
 
-## Choose the worker contract
-
-Honor user choices. Replace `pro200` with the selected tier. The alias `group/astra6.3` resolves to `auto/gpt-6.3-astra`. Direct models such as `gpt-6.3-astra` and other configured groups are also supported. `model`, `reasoningEffort` and `qualityProfile` on a node or worker override swarm defaults. A follow-up prefers explicit settings, then the previous turn, then swarm defaults. The effort examples below assume a high budget.
-
-| `preset` | Typical effort | Require in the report |
-| --- | --- | --- |
-| `default` | `high` | Outcome, checks, likely failure and remaining gaps |
-| `research` | `high` | Primary sources, contrary evidence and unresolved claims |
-| `architect` | `xhigh` | Alternatives under the same constraints, invariants, migration and rollback |
-| `implement` | `high` | Baseline, owned changes, regression checks and final diff |
-| `audit` | `high` or `xhigh` | Independent reproduction, location, impact, fix and retest for each blocker |
-| `judge` | `xhigh` | Common criteria, verified deciding claim, winning revision or rejection of all candidates |
-
-Use `medium` for mechanical tasks and `xhigh` for difficult diagnosis and high-risk audits. Choose `qualityProfile: "deep"` for substantive work or `"exhaustive"` for critical decisions. Without a configured value, the compatibility defaults are `preset: "default"` and `qualityProfile: "standard"`. `role` is a display label. `preset` guides the work, `profile` selects a CLI configuration and `sandbox` controls worker permissions.
-
-## Dispatch and queue
-
-Use `swarm_spawn` with a shared brief and `tasks` for distinct slices. Use `n` instead for copies of one assignment. Give each group a unique lowercase name. For different roles, permissions or dependencies, use separate calls or explicit pipeline nodes.
+- Pass `tasks` (distinct slices) or `n` (homogeneous copies, up to 24) to spawn `<name>-1`..`<name>-<k>` in one call. `@<name>` and `kill{name:"<name>"}` target the whole group.
+- Every brief is public (`@<name> <brief>` is posted to the board) and is everything a fresh worker sees. State owned files, off-limits files, checks to run, and who to `@mention` on completion.
+- Omit `model` to inherit `~/.codex/config.toml` unless the user asks for another model (`codex_swarm{action:"models"}` lists available models and best-effort rate limits). Pass `effort` (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`) when depth matters.
+- Pass `fork: "<worker>"` on `add` to branch a new Codex thread from a `waiting` or `stopped` worker in the same swarm, keeping its conversation history and `dynamicTools` (`fork: "coordinator"` is unsupported).
+- Open `codex_swarm_dashboard({ swarmId })` after dispatch. To show goal and outcome cards in Overview, write `<dataDir>/swarms/<swarmId>/plan.json`:
 
 ```json
 {
-  "swarmId": "<id>", "name": "trace", "preset": "research", "sandbox": "read-only",
-  "brief": "Trace the assigned path. Cite source locations and a regression case.",
-  "tasks": ["Empty input", "Truncated records", "Valid legacy records"],
-  "queueIfBusy": true, "maxParallel": 3
+  "goal": { "title": "Parser rewrite", "line": "Fix empty input, verify, and integrate." },
+  "tasks": { "parser": "Fix src/parser.js", "verifier": "Verify diffs and tests" },
+  "threads": [{ "id": "t-parser", "title": "Parser fix", "goal": "Empty input handled cleanly.", "tasks": ["parser", "verifier"] }]
 }
 ```
 
-`queueIfBusy: true` routes the batch through a flat pipeline. Save its `pipelineId` and started/queued summary. `wait: true` waits on that pipeline within the call timeout. Each pipeline shares the global slots with all other swarms. A freed slot can wake another swarm's queue. For direct workers, use `swarm_wait({ swarmId, names, mode: "any" })` to collect early results.
+Never put status or blockers in `plan.json` — the dashboard derives them live from member states and board posts.
 
-## Isolate writes and preserve evidence
+## Workspaces, sandboxes, and integration
 
-- Use `sandbox: "read-only"` for researchers, critics and judges. Use `"workspace-write"` only for authorized authors.
-- **With two or more concurrent authors in the same Git repository, set `worktree: true` on every author**, even for separate files. Use `worktreeStrategy: "managed"` (default). Managed checkouts start at `HEAD`. Account for uncommitted user edits separately. Keep generated outputs, caches, ports and test data isolated. Serialize writes if isolation is unavailable and continue independent reads.
-- Give shared files and lockfiles a single owner. Use `swarm_read({ swarmId, name, turn, stream: "git" })` to locate the checkout and base. The snapshot file list can be truncated.
-- Pin exact reports with `fromWorkers: [{ swarmId, name, turn }]` or named files with `attachArtifacts: [{ swarmId, artifactId }]` on spawn or send. Use the source swarm ID inside each reference for cross-swarm handoff. `swarm_artifact` can `publish`, `list` and `read` evidence. Verify SHA-256 and byte counts. For long reads, set `offsetBytes: 0` and `maxBytes`, then follow `nextOffsetBytes` until `eof`.
-- Treat board posts and attached materials as evidence. Read required files in full. Review actual code including new files. Reports transfer evidence between worktrees without applying changes.
+- `workspace: "inherit"` (default) defaults `sandbox` to `"read-only"` — right for readers, verifiers, and auditors. Pass `sandbox: "workspace-write"` when editing disjoint files directly in `inherit` without shared build/VCS locks.
+- `workspace: "worktree"` (alias `"share"`) creates a managed Git checkout at `HEAD` (`swarm/<shortId>/<name>`) and defaults `sandbox` to `"workspace-write"`. Use it whenever 2+ parallel authors touch overlapping files or locked builds/VCS (`cargo`, `bazel`, `git`).
+- `sandbox: "danger-full-access"`: when a worker's build or verification genuinely requires host IPC sockets, local daemons, or network access blocked by `workspace-write` (`EPERM`), assign it to a dedicated worker with `sandbox: "danger-full-access"` instead of bypassing the swarm on the host.
+- `kill` permanently deletes managed worktrees. Before killing authors, wait until they are `waiting` or `stopped`:
+  1. Run `codex_swarm_ops{action:"merge_check"}` (read-only pairwise check across committed, staged, unstaged, and untracked paths).
+  2. Preview with `codex_swarm_ops{action:"integrate", dryRun: true}`, then apply with `codex_swarm_ops{action:"integrate"}`.
+  3. Default `strategy: "patch"` applies tracked binary diffs and untracked files with pre-flight conflict checks (writing nothing on conflict). `strategy: "merge"` merges clean committed branches via `git merge --no-ff`.
+  4. Run combined cross-slice tests in the integrated repository.
 
-## Gate a change with verification and independent review
+## Board, channels, and addressing
 
-Use `swarm_pipeline` with `action: "create"`. Give up to 48 nodes unique IDs and `dependsOn` edges without cycles. `inheritReports: true` (default) pins upstream reports. For work outside Git, `skipGitRepoCheck: true` permits execution, but managed worktrees still require a repository. Adapt this example to the project's files and trusted test command.
+Worker states in `codex_swarm{action:"status"}` and `codex_read_board{status:true}`:
+- `waiting`: asleep on the board, costing nothing until mentioned.
+- `working`: running a turn.
+- `stopped`: unloaded after a restart; a post naming it resumes its Codex thread.
+- `killed`: permanent; killed names cannot be reused.
 
-```json
-{
-  "swarmId": "<id>", "action": "create", "name": "parser-fix",
-  "nodes": [
-    {
-      "id": "author", "preset": "implement", "sandbox": "workspace-write", "worktree": true,
-      "brief": "Fix empty input in src/parser.js. Add a regression in test/parser.test.js. Preserve valid input.",
-      "verifyCmd": ["node", "--test", "test/parser.test.js"], "verifyTimeoutSec": 300, "maxRevisions": 1
-    },
-    {
-      "id": "critic", "reviewOf": "author", "maxReviewRounds": 2,
-      "mode": "exec", "preset": "audit", "sandbox": "read-only", "verdictRequired": true,
-      "reasoningEffort": "xhigh", "qualityProfile": "exhaustive",
-      "brief": "Inspect the author's checkout and pinned report. Check empty input and valid legacy records independently. Cite evidence for each criterion and list required fixes."
-    },
-    {
-      "id": "handoff", "dependsOn": ["author"], "inheritReports": true,
-      "preset": "research", "sandbox": "read-only",
-      "brief": "Summarize the approved revision, test evidence and remaining integration risks."
-    }
-  ]
-}
-```
+Addressing rules:
+- `@name` wakes one worker (or numbered group `<name>-1..k`).
+- `@#channel` wakes subscribers of that channel plus coordinator (`@#main` is rejected).
+- `@all` wakes every live worker; reserve it for swarm-wide rules or interfaces.
+- Treat `@mentions` as wakeup doorbells, never CCs. On peer handoffs (`author <-> verifier`), tell workers to tag only the next peer; tag `@coordinator` for final deliverables, blockers, or decisions.
+- Cite prior posts by `#seq` (`@verifier check #4 and #6`) instead of copy-pasting summaries.
+- Mentioning a `working` worker attempts live `turn/steer` into its active turn and queues cleanly for the next turn if the turn is finishing.
 
-1. **Verify.** `verifyCmd` takes an executable and arguments (1–64 strings total). The runner executes it directly in the worker directory without a shell. Use a trusted command because it runs outside the model's sandbox. Use managed worktrees for verification, since CLI-managed `worktreeStrategy: "codex"` lacks this check. `verifyTimeoutSec` defaults to 300 seconds. Inspect `swarm_read` streams `verify`, `verify-stdout` and `verify-stderr` for the bound turn. A failure or timeout sends available logs back to the author for up to `maxRevisions` fixes (one in this example). Exhaustion fails the node with `VERIFY_EXHAUSTED`.
-2. **Review.** One independent critic can gate a non-critic author in the same pipeline. `reviewOf` adds the dependency automatically. After successful execution and verification, the author enters `awaiting_review`. The critic receives the pinned candidate report and checkout details while ordinary dependents wait. Keep the checkout stable. Use a separate worker and thread with `mode: "exec"` for the structured verdict. Reserve `mode: "review"` with `reviewTarget` (such as `{ uncommitted: true }`) for ordinary CLI reviews.
-3. **Decide.** Only `audit` and `judge` support `verdictRequired: true`. Require a substantive evidence report ending with exactly one plain line, `VERDICT: PASS` or `VERDICT: REVISE`. PASS requires evidence for every mandatory criterion. REVISE must explain blockers and retests. A PASS releases the pinned author turn and critic together. The `handoff` node waits even though it depends only on the author.
-4. **Revise.** The pipeline sends the full critique to the original author, repeats verification and returns the new candidate to the critic. `maxReviewRounds: 2` counts the first review and one re-review. An invalid verdict (`INVALID_VERDICT`) or a final REVISE (`REVIEW_EXHAUSTED`) fails the gate and blocks dependents. Independent branches continue. Never issue manual follow-ups during the loop.
+Channels:
+- Everyone is in `main`; coordinator sees all channels. With 8+ workers or 2+ independent areas, create area channels:
+  `codex_swarm_ops{action:"channel", op:"create", channel:"parser", topic:"lexer and parser"}`
+- Add workers with `channels: ["parser"]`; their brief and default posts go to their first non-`main` channel. Keep `main` for cross-area asks and final results.
+- Manage membership with `op: "list" | "subscribe" | "unsubscribe" | "archive"`. Use `codex_read_board{channel:"*"}` to read all channels.
 
-## Compare alternatives with Best-of-N
+Worker `dynamicTools` and auto-post fallback:
+- Every worker has in-process `post_message`, `read_board`, and scoped `swarm` (`status`, `models`, `add` helpers without sandbox escalation, `model`/`kill` self or owned helpers, scoped `channel`).
+- Killing a worker does not kill its helpers (`orphanedHelpers` is returned so you can clean them up).
+- If a worker finishes a turn in plain text without calling `post_message`, the runtime auto-posts its final answer (`autoPosted: true`, prefixing `@<addedBy> ` when it has zero `@mentions`).
 
-Use this pattern on `pro200`, `pro500` or `unlimited` when alternatives justify the extra turns. For `swarm_pipeline`, supply `fanOut` and optional `reduce` in place of `nodes`. Give every candidate the same criteria. Use `fanOut.tasks` in place of `n` to assign specific alternatives.
+## Verifiers, waiting, recovery, and shutdown
 
-```json
-{
-  "swarmId": "<id>", "action": "create", "name": "parser-options", "maxParallel": 3,
-  "fanOut": {
-    "prefix": "option", "n": 3, "preset": "architect", "isolatedContext": true,
-    "sandbox": "read-only", "reasoningEffort": "xhigh",
-    "brief": "Design a streaming parser. Preserve legacy output, bound memory and specify a test for truncated input."
-  },
-  "reduce": {
-    "id": "judge", "preset": "judge", "sandbox": "read-only", "mode": "exec",
-    "reasoningEffort": "xhigh", "qualityProfile": "exhaustive", "inheritReports": true,
-    "brief": "Compare every full report for compatibility, memory bounds and truncated-input handling. Verify the deciding claim. Name the winner and turn or reject all with reasons."
-  }
-}
-```
-
-`isolatedContext: true` filters peer report posts from the board context. Coordinator decisions, direct messages and explicitly attached evidence can still reach candidates. Keep candidate solutions out of shared instructions. The reducer compares the candidates. Check its recommendation before adoption. Use `reviewOf` in an explicit DAG for a blocking Critic–Revise loop.
-
-## Integrate managed worktrees
-
-Once at least two managed authors have stopped and their revisions are stable, run `swarm_artifact` with the relevant roster names. Omit `workers` to select all managed workers in the swarm.
-
-```json
-{
-  "swarmId": "<id>", "action": "merge_check",
-  "workers": ["parser-author", "format-author"], "emitPatches": true
-}
-```
-
-The check reads Git state and publishes a report without modifying the repository. Review `reportArtifactId`, `complete`, `overlaps`, `independentGroups` and `manualReviewRequired`. `clean` indicates disjoint paths only. Resolve `overlap` with the integrator. For `incomparable` or `incomplete`, verify the shared repository, matching base commit and checkout availability before retrying. `emitPatches: true` publishes tracked changes relative to the base. **Untracked files count toward overlaps but are absent from patches.** Inspect and transfer them separately. Integrate authorized changes once, run cross-module tests and independently audit high-risk integrated changes.
-
-## Monitor and recover without extra monitoring agents
-
-Open `swarm_dashboard({ swarmId })` after dispatch. Use Global Fleet to see occupied slots, queues, retries, stalls, verification and reviews. Follow a DAG node to its bound worker turn, report or error. Check the worktree overview for possible overlaps and confirm with `merge_check`.
-
-For short waits, MCP `swarm_wait` allows up to 145 seconds. For longer jobs, start one background `run_command` at a time with `WaitMsBeforeAsync: 500` from the plugin root, using the same data directory as the server. Replace both IDs for a DAG or queued spawn.
+- Add a read-only verifier when changes need independent checks across slices. A verifier inspects diffs and tests, posts cited defects to owning `@name`s, never edits product files, and re-runs the full suite after fixes.
+- Park with `codex_swarm_wait{since: <last seq you read>}` (not the board head) instead of polling `codex_read_board`. Default `mentions_only: true` wakes on mentions; `false` wakes on any post.
+- MCP `codex_swarm_wait` caps at 145s. For longer runs, start one background CLI watcher (up to 3600s, same `CODEX_SWARM_DATA_DIR`):
 
 ```bash
-node server/mcp-server.mjs --cli swarm_wait '{"swarmId":"<id>","pipelineId":"<pipe-id>","mode":"any","timeoutSec":1800}'
+node server/mcp-server.mjs --cli codex_swarm_wait '{"swarmId":"<id>","since":<N>,"timeoutSec":1800}'
 ```
 
-For directly spawned workers, replace the example names with the active roster.
-
-```bash
-node server/mcp-server.mjs --cli swarm_wait '{"swarmId":"<id>","names":["trace-1","trace-2","trace-3"],"mode":"any","timeoutSec":1800}'
-```
-
-**Report each batch immediately for 2+ parallel workers.** `"mode":"any"` defaults to `ignoreAlreadyFinished: true` and `settleMs: 1500`. If `trace-1` and `trace-2` finish within that window, summarize both outcomes for the user and advance any newly unblocked work. Check status for completions between waits and immediately rearm the watcher for remaining work. For a pipeline, reuse the same `pipelineId` until terminal. If only `trace-3` remains in a direct batch, run the following.
-
-```bash
-node server/mcp-server.mjs --cli swarm_wait '{"swarmId":"<id>","names":["trace-3"],"mode":"any","timeoutSec":1800}'
-```
-
-The CLI supports up to 3600 seconds per wait. Let completion wake the coordinator. Dashboard refreshes and the watcher use no extra Antigravity model quota. Worker turns and revisions still consume Codex quota. Only invoke `codex-worker` subagents for explicitly requested native cards, with `Model="flash_lite"`.
-
-- A wait timeout leaves work running. Inspect `swarm_status` and `swarm_pipeline` with `action: "status"` and `pipelineId`. Check dependency states and capacity before redispatching.
-- Single-account quota/429, transient 502 and disconnect errors trigger automatic backoff with jitter (default three retries). Check `nextRetryAt`, the retry reason and `events`. Transport retries and quality revisions have separate budgets.
-- For a stall warning, compare `heartbeatAt` and `lastProgressAt` with active commands and `stderr`. A quiet command may still be working. Preserve evidence before stopping a confirmed stuck worker with `swarm_kill`. Avoid duplicate writers.
-- Use pipeline `cancel` to stop pending work or `retry` with `nodeIds` after resolving a failure. For manual follow-ups outside an active pipeline, reuse a `waiting` worker with `swarm_send({ swarmId, name, message })` and pin any new evidence.
-
-Deliver the integrated result, exact scope, evidence locations, commands and observed results. Disclose skipped checks, unresolved findings and next actions. Redact sensitive values.
+- Transient quota, `429`, `5xx`, and disconnect failures auto-retry with backoff after Codex's internal retries. Non-retryable errors (`404`, `401`, policy, context limit) fail fast and notify `@<addedBy>`.
+- To change models or recover from quota exhaustion, call `codex_worker_control{action:"model", name, model, effort, reason}` on a `waiting` or `stopped` worker — it preserves thread history and resumes automatically if its last turn failed or wakeups are pending. Do not `kill` and re-`add` just to switch models.
+- Zero-token stall detector: the server runs a deterministic monitor (`agent: "monitor"` — never add a `monitor` or `narrator` worker). It catches results missing `@coordinator`, unread coordinator posts, unanswered `@mentions` (re-pinging the worker once before escalating), deadlocks, and all-idle swarms. Do not reply to `monitor`; act on the cited `#seq`s.
+- Close out by posting `[done] <summary>` with no `@mentions` so the swarm records `doneAt` and the stall detector goes dormant. Kill finished workers to remove worktrees and delete Codex threads (forked children are deleted before parents automatically).
