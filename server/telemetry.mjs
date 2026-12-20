@@ -237,6 +237,87 @@ function computeCacheHitRate(usage) {
   return Number((cached / input).toFixed(4));
 }
 
+export function recordRuntimeTurnTelemetry(dataDir, {
+  swarmId, contextId = null, workerName, turn = 1, threadId = null,
+  backend = "app-server", pure = false, model = null, effort = "medium",
+  sandbox = "read-only", worktree = false, autoWorktree = false, allowSharedCheckout = false,
+  dispatchOrigin = "direct_add", outcome = "succeeded", errorKind = null, retryCount = 0,
+  queuedAt = null, startedAt = null, firstProgressAt = null, finishedAt = null,
+  promptBytes = 0, commandCount = 0, startupRitualCount = 0, interactiveHangSuspected = false,
+  peerWakeStreak = 0, usage = null, usageComplete = false, transcriptFile = null, compress = true,
+} = {}) {
+  try {
+    if (!dataDir || !swarmId || !workerName) return null;
+    const build = getBuildInfo();
+    const doneAt = finishedAt || new Date().toISOString();
+    const normUsage = usage ? {
+      input_tokens: Number(usage.input_tokens ?? usage.inputTokens ?? 0),
+      cached_input_tokens: Number(usage.cached_input_tokens ?? usage.cachedInputTokens ?? 0),
+      output_tokens: Number(usage.output_tokens ?? usage.outputTokens ?? 0),
+      reasoning_output_tokens: Number(usage.reasoning_output_tokens ?? usage.reasoningOutputTokens ?? 0),
+    } : null;
+    let eventsBytes = fileSizeSafe(transcriptFile);
+    let eventsDiskBytes = eventsBytes;
+    let eventsCompressed = false;
+    if (compress && transcriptFile && fs.existsSync(transcriptFile)) {
+      const res = compressEventsFile(transcriptFile);
+      if (res.compressed) {
+        eventsCompressed = true;
+        eventsBytes = res.rawBytes;
+        eventsDiskBytes = res.compressedBytes;
+      }
+    }
+    const entry = {
+      schemaVersion: TELEMETRY_SCHEMA_VERSION,
+      source: "ledger",
+      ts: doneAt,
+      pluginVersion: build.pluginVersion,
+      gitHead: build.gitHead,
+      swarmId,
+      contextId,
+      workerName,
+      turn,
+      threadId,
+      backend,
+      dispatchOrigin,
+      mode: backend === "exec" ? "exec" : "app-server",
+      model,
+      reasoningEffort: effort,
+      sandbox,
+      worktree: Boolean(worktree),
+      autoWorktree: Boolean(autoWorktree),
+      allowSharedCheckout: Boolean(allowSharedCheckout),
+      pure: Boolean(pure),
+      queuedAt,
+      startedAt,
+      firstProgressAt,
+      finishedAt: doneAt,
+      queueDelayMs: msBetween(queuedAt, startedAt),
+      durationMs: msBetween(startedAt, doneAt),
+      timeToFirstProgressMs: msBetween(startedAt, firstProgressAt),
+      promptBytes: Number(promptBytes) || 0,
+      eventsBytes,
+      eventsDiskBytes,
+      eventsCompressed,
+      commandCount: Number(commandCount) || 0,
+      startupRitualCount: Number(startupRitualCount) || 0,
+      interactiveHangSuspected: Boolean(interactiveHangSuspected),
+      peerWakeStreak: Number(peerWakeStreak) || 0,
+      outcome,
+      errorKind: outcome === "succeeded" ? null : errorKind,
+      retryCount: Number(retryCount) || 0,
+      usage: normUsage,
+      usageComplete: Boolean(usageComplete && normUsage),
+      cacheHitRate: computeCacheHitRate(normUsage),
+    };
+    const file = path.join(telemetryDir(dataDir), `turns-${utcDateStamp(doneAt)}.jsonl`);
+    appendJsonlBestEffort(file, entry);
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
 export function recordTurnTelemetry(dataDir, { spec, meta, receipt, runtime, compress = true } = {}) {
   try {
     if (!dataDir || !spec || !receipt) return null;
@@ -535,21 +616,56 @@ export function compactHistoricalLogs(dataDir, { minBytes = DEFAULT_COMPRESS_MIN
   let savedBytes = 0;
 
   for (const swarmId of fs.readdirSync(swarmsRoot)) {
-    const workersDir = path.join(swarmsRoot, swarmId, "workers");
-    if (!fs.existsSync(workersDir)) continue;
-    for (const workerName of fs.readdirSync(workersDir)) {
-      const wDir = path.join(workersDir, workerName);
-      const meta = readJsonSafeLocal(path.join(wDir, "meta.json"));
-      const activeTurn = meta && ["starting", "running", "cancelling"].includes(meta.status)
-        ? (meta.turnCount || 1)
-        : null;
-      for (const f of fs.readdirSync(wDir)) {
-        const m = /^turn-(\d+)\.events\.jsonl$/.exec(f);
-        if (!m) continue;
-        const turn = Number(m[1]);
+    const sDir = path.join(swarmsRoot, swarmId);
+    const workersDir = path.join(sDir, "workers");
+    if (fs.existsSync(workersDir)) {
+      for (const workerName of fs.readdirSync(workersDir)) {
+        const wDir = path.join(workersDir, workerName);
+        const meta = readJsonSafeLocal(path.join(wDir, "meta.json"));
+        const activeTurn = meta && ["starting", "running", "cancelling"].includes(meta.status)
+          ? (meta.turnCount || 1)
+          : null;
+        for (const f of fs.readdirSync(wDir)) {
+          const m = /^turn-(\d+)\.events\.jsonl$/.exec(f);
+          if (!m) continue;
+          const turn = Number(m[1]);
+          scanned++;
+          if (turn === activeTurn) { skippedActive++; continue; }
+          const full = path.join(wDir, f);
+          const size = fileSizeSafe(full);
+          if (size < minBytes) continue;
+          if (dryRun) {
+            compressed++;
+            rawBytes += size;
+            const estGz = Math.round(size * 0.16);
+            compressedBytes += estGz;
+            savedBytes += Math.max(0, size - estGz);
+          } else {
+            const res = compressEventsFile(full, { minBytes });
+            if (res.compressed) {
+              compressed++;
+              rawBytes += res.rawBytes;
+              compressedBytes += res.compressedBytes;
+              savedBytes += res.savedBytes;
+            }
+          }
+        }
+      }
+    }
+    // Also compact v0.6 Zero-DAG transcripts/*.jsonl (skipping currently working workers).
+    const transcriptsDir = path.join(sDir, "transcripts");
+    if (fs.existsSync(transcriptsDir)) {
+      const members = readJsonSafeLocal(path.join(sDir, "members.json")) || {};
+      for (const f of fs.readdirSync(transcriptsDir)) {
+        if (!f.endsWith(".jsonl")) continue;
+        const wName = f.slice(0, -".jsonl".length);
         scanned++;
-        if (turn === activeTurn) { skippedActive++; continue; }
-        const full = path.join(wDir, f);
+        const member = members[wName];
+        if (member && !member.killed && (member.state === "working" || member.retrying)) {
+          skippedActive++;
+          continue;
+        }
+        const full = path.join(transcriptsDir, f);
         const size = fileSizeSafe(full);
         if (size < minBytes) continue;
         if (dryRun) {
@@ -608,8 +724,11 @@ function scanDiskFootprint(dataDir) {
       } else if (ent.isFile()) {
         const sz = fileSizeSafe(full);
         totalBytes += sz;
-        if (ent.name.endsWith(".events.jsonl")) { rawEventsBytes += sz; rawEventsFiles++; }
-        else if (ent.name.endsWith(".events.jsonl.gz")) { gzEventsBytes += sz; gzEventsFiles++; }
+        if (ent.name.endsWith(".events.jsonl") || (cur.endsWith(`${path.sep}transcripts`) && ent.name.endsWith(".jsonl"))) {
+          rawEventsBytes += sz; rawEventsFiles++;
+        } else if (ent.name.endsWith(".events.jsonl.gz") || (cur.endsWith(`${path.sep}transcripts`) && ent.name.endsWith(".jsonl.gz"))) {
+          gzEventsBytes += sz; gzEventsFiles++;
+        }
       }
     }
   }

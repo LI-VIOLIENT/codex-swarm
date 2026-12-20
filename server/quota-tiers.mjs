@@ -139,6 +139,10 @@ export function getMaxConcurrentConfig(dataDir = null, quotaTier = null) {
   };
 }
 
+export function getMaxConcurrent(dataDir = null, quotaTier = null) {
+  return getMaxConcurrentConfig(dataDir, quotaTier).maxConcurrent;
+}
+
 export function setQuotaTier(dataDir, tier) {
   const quotaTier = normalizeQuotaTier(tier);
   const settings = { ...readSettings(dataDir), quotaTier, updatedAt: new Date().toISOString() };

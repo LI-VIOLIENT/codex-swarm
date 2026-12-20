@@ -4,48 +4,7 @@
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/server/mcp-server.mjs"
-      ],
-      "tools": {
-        "swarm_spawn": {
-          "eager": true
-        },
-        "swarm_send": {
-          "eager": true
-        },
-        "swarm_status": {
-          "eager": true
-        },
-        "swarm_wait": {
-          "eager": true
-        },
-        "swarm_board": {
-          "eager": true
-        },
-        "swarm_read": {
-          "eager": true
-        },
-        "swarm_kill": {
-          "eager": true
-        },
-        "swarm_create": {
-          "eager": true
-        },
-        "swarm_artifact": {
-          "eager": true
-        },
-        "swarm_pipeline": {
-          "eager": true
-        },
-        "swarm_dashboard": {
-          "eager": true
-        },
-        "swarm_set_concurrency": {
-          "eager": true
-        },
-        "swarm_telemetry": {
-          "eager": true
-        }
-      }
+      ]
     }
   }
 }
