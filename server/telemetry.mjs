@@ -239,7 +239,7 @@ function computeCacheHitRate(usage) {
 
 export function recordRuntimeTurnTelemetry(dataDir, {
   swarmId, contextId = null, workerName, turn = 1, threadId = null,
-  backend = "app-server", pure = false, model = null, effort = "medium",
+  harness = "codex", backend = "app-server", pure = false, model = null, effort = "medium",
   sandbox = "read-only", worktree = false, autoWorktree = false, allowSharedCheckout = false,
   dispatchOrigin = "direct_add", outcome = "succeeded", errorKind = null, retryCount = 0,
   queuedAt = null, startedAt = null, firstProgressAt = null, finishedAt = null,
@@ -278,9 +278,10 @@ export function recordRuntimeTurnTelemetry(dataDir, {
       workerName,
       turn,
       threadId,
+      harness: harness || "codex",
       backend,
       dispatchOrigin,
-      mode: backend === "exec" ? "exec" : "app-server",
+      mode: backend === "exec" ? "exec" : backend || "app-server",
       model,
       reasoningEffort: effort,
       sandbox,
@@ -804,6 +805,7 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
 
   const outcomes = countBy(turns, (t) => t.outcome);
   const errorKinds = countBy(turns.filter((t) => t.errorKind), (t) => t.errorKind);
+  const harnesses = countBy(turns, (t) => t.harness || "codex");
   const efforts = countBy(turns, (t) => t.reasoningEffort);
   const sandboxes = countBy(turns, (t) => t.sandbox);
   const origins = countBy(turns, (t) => t.dispatchOrigin);
@@ -879,6 +881,7 @@ export function summarizeTelemetry(dataDir, { days = 7, includeBackfill = true }
       deferredBoardTurns,
     },
     adoption: {
+      harnesses,
       efforts,
       sandboxes,
       origins,
@@ -908,7 +911,7 @@ export function formatTelemetrySummary(s) {
     `- Latency: compute=${(s.latencyMs.totalWorkerSec / 3600).toFixed(2)}h | p50=${sec(s.latencyMs.durationP50)} p90=${sec(s.latencyMs.durationP90)} p95=${sec(s.latencyMs.durationP95)} max=${sec(s.latencyMs.durationMax)} | coldStart p50=${sec(s.latencyMs.coldStartP50)} | queueDelay p50=${sec(s.latencyMs.queueDelayP50)}`,
     `- Tokens: in=${s.tokens.inputTokens.toLocaleString()} (cache=${s.tokens.cacheHitRate != null ? `${(s.tokens.cacheHitRate * 100).toFixed(2)}%` : "—"}, uncached=${s.tokens.uncachedInputTokens.toLocaleString()}) out=${s.tokens.outputTokens.toLocaleString()}`,
     `- Hygiene: startupRituals=${s.hygiene.startupRitualTurns} (${pct(s.hygiene.startupRitualTurns, s.counts.turns)}), interactiveHangs=${s.hygiene.interactiveHangTurns}, stalls=${s.hygiene.stallTurns}, deferredBoard=${s.hygiene.deferredBoardTurns}`,
-    `- Adoption: efforts=${JSON.stringify(s.adoption.efforts)} | sandboxes=${JSON.stringify(s.adoption.sandboxes)} | worktree=${s.adoption.worktreeTurns} (auto=${s.adoption.autoWorktreeTurns}) | pure=${s.adoption.pureTurns} | isolated=${s.adoption.isolatedTurns} | verifyCmd=${s.adoption.verifyCmdTurns}`,
+    `- Adoption: harnesses=${JSON.stringify(s.adoption.harnesses || { codex: s.counts.turns })} | efforts=${JSON.stringify(s.adoption.efforts)} | sandboxes=${JSON.stringify(s.adoption.sandboxes)} | worktree=${s.adoption.worktreeTurns} (auto=${s.adoption.autoWorktreeTurns}) | pure=${s.adoption.pureTurns} | isolated=${s.adoption.isolatedTurns} | verifyCmd=${s.adoption.verifyCmdTurns}`,
     `- Ops: dashboardSelection=${JSON.stringify(s.ops.dashboardSelectionSources)} | tools=${JSON.stringify(s.ops.byTool)}`,
     `- Disk: total=${mb(s.disk.totalBytes)} | rawEvents=${mb(s.disk.rawEventsBytes)} (${s.disk.rawEventsFiles} files) | gzEvents=${mb(s.disk.gzEventsBytes)} (${s.disk.gzEventsFiles} files)`,
   ];

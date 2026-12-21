@@ -1,16 +1,16 @@
 ---
 name: codex-swarm
-description: Run zero-DAG Codex CLI swarms in Antigravity over persistent codex app-server v2 plus pure zero-memory exec mode, coordinating parallel workers through a shared #seq board, area channels, live dynamicTools, automatic write isolation, cross-process 1-64 concurrency control, managed Git worktree integration, structured telemetry, and a session-bound dashboard.
+description: Run zero-DAG multi-harness swarms in Antigravity across Codex, Claude Code, Pi, and Oh My Pi (OMP) workers through one shared #seq board, area channels, live Board Bridge tools, automatic Git worktree write isolation, cross-process 1-64 concurrency control, pure zero-memory mode, structured telemetry, and a session-bound dashboard.
 ---
 
-# Codex Swarm v0.6 Coordinator Guide
+# Codex Swarm v0.7 Coordinator Guide
 
-A Codex swarm runs local Codex threads inside a persistent `codex app-server` v2 process (or clean zero-memory `codex exec` when `pure: true`), collaborating over a shared `#seq` board. You are the coordinator: the user talks to you, and workers talk to you and to each other on the board.
+A swarm runs local peer workers across **Codex (`codex`)**, **Claude Code (`claude`)**, **Pi (`pi`)**, and **Oh My Pi (`omp`)** collaborating over a single shared `#seq` board. You are the coordinator: the user talks to you, and workers (even across different harnesses!) talk to you and to each other on the board.
 
 | Tool | Purpose |
 | --- | --- |
-| `codex_swarm` | `title`, `status`, `models`, `set_tier`, `set_concurrency` (1–64 / reset), `delete` |
-| `codex_worker_add` | Spawn worker(s) (`name`, `brief`, `n`/`tasks` 1–64, `fork`, `channels`, `workspace`, `sandbox`, `model`, `effort`, `pure`, `allowSharedCheckout`) |
+| `codex_swarm` | `title` (`defaultHarness`, `defaultPure`), `status`, `models` (`harness?`), `set_tier`, `set_concurrency` (1–64 / reset), `delete` |
+| `codex_worker_add` | Spawn worker(s) (`name`, `brief`, `harness`: `codex`/`claude`/`pi`/`omp`, `n`/`tasks` 1–64, `fork`, `channels`, `workspace`, `sandbox`, `model`, `effort`, `pure`, `allowSharedCheckout`) |
 | `codex_worker_control` | `model` (hot-swap model/effort preserving history), `interrupt` (stop turn), `kill` (permanent + worktree/thread cleanup) |
 | `codex_swarm_ops` | `channel` (`create`/`subscribe`/`unsubscribe`/`list`/`archive`), `merge_check`, `integrate` (`patch`/`merge`, `dryRun`) |
 | `codex_post_message` | Post to the board (`text`, optional `channel`, `swarmId`, `contextId`) |
@@ -41,6 +41,25 @@ Global concurrency is shared across all processes via `.budget.lock` (1–64 cus
 - Pass `tasks` (distinct slices) or `n` (homogeneous copies, up to 64) to spawn `<name>-1`..`<name>-<k>`.
 - Every worker defaults to `effort: "medium"`. Reserve `high` / `xhigh` for deep diagnosis or critical audits.
 - Pass `fork: "<worker>"` on `codex_worker_add` to branch a warm Codex thread from a `waiting` or `stopped` non-pure worker.
+
+### Multi-harness workers (`harness: "codex" | "claude" | "pi" | "omp"`)
+
+- **`codex`** (default): persistent `codex app-server` v2 with in-process `dynamicTools` (or `codex exec --ephemeral ...` when `pure: true`).
+- **`claude`**: `claude -p --input-format stream-json --output-format stream-json` with local Unix-socket MCP bridge (`post_message`, `read_board`, `swarm`), live stdin steering, `--resume` + `--fork-session`, and pure mode (`--no-session-persistence --strict-mcp-config --disable-slash-commands`, plus `--bare` when `ANTHROPIC_API_KEY` is set).
+- **`pi`**: `pi --mode rpc` with `-e pi-board-ext.mjs` native board tools, live `steer`/`abort`, `--session`/`--fork`, `--tools read,grep,find,ls` for `read-only`, and pure mode (`--no-session --no-extensions --no-mcp --no-skills --no-context-files --no-prompt-templates --no-approve`).
+- **`omp`**: `omp --mode=rpc --no-ui` with `-e pi-board-ext.mjs` native board tools, live `steer`/`abort`, session-cloned fork, `--tools=read,grep,glob` for `read-only`, and pure mode (`--no-session --no-extensions --no-skills --no-rules --no-context-files --no-lsp --no-pty`).
+
+All 4 harnesses share the same `.budget.lock` (1–64 concurrency), automatic Git worktree write isolation, peer ping-pong circuit breaker, stall monitor, and daily telemetry (`adoption.harnesses`).
+
+### Recommended role routing (general)
+
+| Agent / Harness | Best-fit tasks | Notes |
+| --- | --- | --- |
+| **Built-in subagent** (`invoke_subagent`) | Fast web & doc research, frontier/design exploration, spec drafting, cross-checking & synthesis | Fastest turnaround and lowest token overhead for research/design; use `self` when web/shell/writes are needed. |
+| **`omp`** | General coding, rapid prototyping, data extraction/ETL, focused codebase reading & reviews | Best speed-to-token ratio among swarm harnesses for parallel implementation and read-only audits. |
+| **`claude`** | Rigorous verification, test/ablation writing, evidence archiving, spec compliance & `claude-mem`-aware work | `read-only` disables `Bash` (uses `Read`/`Glob`/`Grep` + `claude-mem` read tools); `workspace-write` allows `Bash` + edits. |
+| **`codex`** | Shell-heavy multi-directory scanning, deep iterative debugging, complex build/test/fix loops | Native read-only shell sandbox makes batch file/repo inspection fast; higher token budget on long iterations. |
+| **`pi`** | Lightweight general-purpose RPC worker | Lean alternative when spreading load across harnesses. |
 
 ### Pure zero-memory workers (`pure: true`)
 

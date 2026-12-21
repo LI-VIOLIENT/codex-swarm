@@ -31,6 +31,11 @@ const $ = (id) => document.getElementById(id);
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 const badge = (text, cls = "b-muted") => `<span class="badge ${cls}">${esc(text)}</span>`;
+const HARNESS_LABELS = { codex: "Codex", claude: "Claude", pi: "Pi", omp: "OMP" };
+const harnessBadge = (h) => {
+  const id = h && HARNESS_LABELS[h] ? h : "codex";
+  return badge(HARNESS_LABELS[id], `b-${id}`);
+};
 const workerLink = (name, tab = "stream") => `<button class="btn-link" type="button" data-inspect="${esc(name)}" data-inspect-tab="${esc(tab)}">@${esc(name)}</button>`;
 const retryLeft = (ms) => `${Math.max(0, Math.ceil((ms - Date.now()) / 1000))}s`;
 const fmtNum = (n) => (!Number.isFinite(n) ? "0" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
@@ -592,7 +597,7 @@ function renderFleetView(data) {
   const cards = fleet.map((f) => {
     const mdl = `${f.resolvedModel || f.model || "默认模型"} · ${f.effort || "medium"}`;
     return `<button class="agent-card" type="button" data-jump-swarm="${esc(f.swarmId)}" data-jump-worker="${esc(f.name)}">
-      <div class="row between"><div class="row nowrap"><span class="dot d-${esc(f.state || "working")}"></span><strong class="trunc">@${esc(f.name)}</strong>${f.pure ? badge("纯净", "b-pure") : ""}</div>${stateBadge(f)}</div>
+      <div class="row between"><div class="row nowrap"><span class="dot d-${esc(f.state || "working")}"></span><strong class="trunc">@${esc(f.name)}</strong>${harnessBadge(f.harness)}${f.pure ? badge("纯净", "b-pure") : ""}</div>${stateBadge(f)}</div>
       <div class="muted trunc">${esc(f.swarmTitle || f.swarmId)}${f.workspace?.branch ? ` · ${esc(f.workspace.branch)}` : ""}</div>
       <div class="row"><span class="mono muted trunc">${esc(mdl)}</span>${f.autoWorktree ? badge("auto-worktree", "b-info") : ""}</div>
       <div class="sub trunc">${esc(f.lastError?.message || f.lastActivity || "运行中…")}</div>
@@ -636,7 +641,7 @@ function renderOverview(swarm) {
       const mdl = `${m.resolvedModel || m.model || "默认模型"} · ${m.effort || "medium"}`;
       const act = m.lastError?.message || m.lastActivity || (m.killed ? "已终止" : "待命中");
       const ws = m.workspace?.mode === "worktree" ? badge(m.autoWorktree ? "auto-worktree" : (m.workspace.branch || "worktree"), "b-info") : "";
-      return `<button class="agent-card" type="button" data-inspect="${esc(m.name)}"><div class="row between"><div class="row nowrap"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong class="trunc">@${esc(m.name)}</strong>${m.pure ? badge("纯净", "b-pure") : ""}</div>${stateBadge(m)}</div><div class="row"><span class="mono muted trunc">${esc(mdl)}</span>${ws}</div><div class="sub trunc">${esc(act)}</div></button>`;
+      return `<button class="agent-card" type="button" data-inspect="${esc(m.name)}"><div class="row between"><div class="row nowrap"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong class="trunc">@${esc(m.name)}</strong>${harnessBadge(m.harness)}${m.pure ? badge("纯净", "b-pure") : ""}</div>${stateBadge(m)}</div><div class="row"><span class="mono muted trunc">${esc(mdl)}</span>${ws}</div><div class="sub trunc">${esc(act)}</div></button>`;
     }).join("");
     parts.push(`<div class="section-label">成员 (${swarm.workers.length})</div><div class="grid">${cards}</div>`);
   } else parts.push(`<div class="card"><div class="muted">当前蜂群还没有派出 worker。</div></div>`);
@@ -658,12 +663,16 @@ function renderModelControls(m, live) {
   const canSwap = live && !m.pure && (m.state === "waiting" || m.state === "stopped");
   const dis = !canSwap || state.busyAction ? " disabled" : "";
   const title = m.pure ? ` title="纯净零记忆模式不支持热切模型/续跑"` : canSwap ? "" : ` title="仅在成员待命或停止时可切换"`;
+  const h = m.harness || "codex";
   const curModel = m.model || "";
   const mOpts = [`<option value=""${curModel === "" ? " selected" : ""}>${esc(m.resolvedModel ? `默认 (${m.resolvedModel})` : "默认模型")}</option>`];
-  const seen = new Set(state.models.map((mod) => (mOpts.push(`<option value="${esc(mod.id)}"${curModel === mod.id ? " selected" : ""}>${esc(mod.label)}</option>`), mod.id)));
+  const presetModels = h === "claude"
+    ? [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }, { id: "claude-opus-4-6", label: "Claude Opus 4.6" }, { id: "claude-haiku-4-5", label: "Claude Haiku 4.5" }]
+    : h === "codex" ? state.models : [];
+  const seen = new Set(presetModels.map((mod) => (mOpts.push(`<option value="${esc(mod.id)}"${curModel === mod.id ? " selected" : ""}>${esc(mod.label)}</option>`), mod.id)));
   if (curModel && !seen.has(curModel)) mOpts.push(`<option value="${esc(curModel)}" selected>${esc(curModel)}</option>`);
   const curEffort = m.effort || "medium";
-  const efforts = getEffortOptions(curModel, m.resolvedModel, curEffort);
+  const efforts = h === "codex" ? getEffortOptions(curModel, m.resolvedModel, curEffort) : DEFAULT_EFFORTS;
   const eOpts = efforts.map((lv) => `<option value="${esc(lv)}"${curEffort === lv ? " selected" : ""}>深度: ${esc(lv)}</option>`);
   return `<div class="row">
     <select class="ctrl-select sm" data-model-swap="${esc(m.name)}" aria-label="模型"${dis}${title}>${mOpts.join("")}</select>
@@ -706,8 +715,10 @@ function renderStreamEntry(entry, idx, openFolds) {
   }
   if (type === "dynamicToolCall" || type === "tool") {
     const out = item.contentItems?.map((c) => c.text).filter(Boolean).join("\n") || item.result || "";
+    const a = item.arguments || {};
+    const summary = a.text ? a.text.slice(0, 80) : (a.file_path || a.path || a.pattern || a.query || item.status || "called");
     const payload = [item.arguments ? `args: ${JSON.stringify(item.arguments, null, 2)}` : "", out ? `result: ${out}` : ""].filter(Boolean).join("\n\n");
-    return stepCard(item.tool || item.name || "tool", item.success === false ? "b-err" : "b-ok", item.arguments?.text ? item.arguments.text.slice(0, 80) : (item.status || "called"), payload);
+    return stepCard(item.tool || item.name || "tool", item.success === false ? "b-err" : "b-ok", String(summary), payload);
   }
   if (type === "error" || type === "retry") {
     return stepCard(type, type === "error" ? "b-err" : "b-warn", item.code || type, item.message || item.error?.message || item.detail || "");
@@ -738,7 +749,7 @@ function renderAgentsView(swarm) {
   const rail = swarm.workers.map((w) => {
     const mdl = `${w.resolvedModel || w.model || "默认"} · ${w.effort || "medium"}`;
     return `<button class="rail-item ${w.name === m.name ? "active" : ""} ${w.killed ? "is-killed" : ""}" type="button" data-inspect="${esc(w.name)}">
-      <div class="row between nowrap"><div class="row nowrap"><span class="dot d-${esc(w.killed ? "killed" : w.state || "waiting")}"></span><span class="rail-name trunc">@${esc(w.name)}</span></div>${w.pure ? badge("纯", "b-pure") : ""}${w.state === "working" ? badge("run", "b-info") : w.lastError ? badge("err", "b-err") : ""}</div>
+      <div class="row between nowrap"><div class="row nowrap"><span class="dot d-${esc(w.killed ? "killed" : w.state || "waiting")}"></span><span class="rail-name trunc">@${esc(w.name)}</span></div>${harnessBadge(w.harness)}${w.pure ? badge("纯", "b-pure") : ""}${w.state === "working" ? badge("run", "b-info") : w.lastError ? badge("err", "b-err") : ""}</div>
       <div class="muted mono trunc">${esc(mdl)}</div>
       <div class="muted trunc">${esc(w.lastError?.message || w.lastActivity || w.state)}</div>
     </button>`;
@@ -779,10 +790,10 @@ function renderAgentsView(swarm) {
     <aside class="agent-rail" aria-label="成员列表">${rail}</aside>
     <section class="inspector-pane">
       <div class="insp-head">
-        <div class="row between"><div class="row"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong>@${esc(m.name)}</strong>${stateBadge(m)}<span class="muted">T${esc(m.turns || 0)} · ${esc(tokStr)}</span></div><div class="row">${actions}</div></div>
+        <div class="row between"><div class="row"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong>@${esc(m.name)}</strong>${harnessBadge(m.harness)}${stateBadge(m)}<span class="muted">T${esc(m.turns || 0)} · ${esc(tokStr)}</span></div><div class="row">${actions}</div></div>
         ${renderModelControls(m, live)}
       </div>
-      ${m.pure ? `<div class="notice-bar" role="status">纯净零记忆模式（--ephemeral --ignore-user-config --ignore-rules）：会话不落盘，不支持 resume 追问或热切模型。</div>` : ""}
+      ${m.pure ? `<div class="notice-bar" role="status">纯净零记忆模式（${esc(HARNESS_LABELS[m.harness || "codex"] || "Codex")} zero-memory）：会话不落盘，不支持 resume 追问或热切模型。</div>` : ""}
       <div class="insp-subnav"><div class="seg">${subTabs}</div>${rightTool}</div>
       <div id="insp-body" class="insp-body">${body}</div>
     </section>
@@ -995,7 +1006,7 @@ async function boot() {
   await closeInst(app);
   app = null;
 
-  const inst = new App({ name: "Codex Swarm", version: "0.6.0" }, {});
+  const inst = new App({ name: "Codex Swarm", version: "0.7.0" }, {});
   inst.ontoolinput = ({ arguments: args }) => {
     if (gen !== seqs.connect) return;
     if (typeof args?.contextId === "string" && args.contextId.trim()) state.contextId = args.contextId.trim();

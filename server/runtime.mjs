@@ -10,7 +10,11 @@ import {
   runPureExecTurn,
   toSandboxPolicy,
 } from "./app-server.mjs";
+import { BoardBridge } from "./board-bridge.mjs";
 import { BoardStore, validateChannel, validateName } from "./board.mjs";
+import { ClaudeDriver } from "./drivers/claude-driver.mjs";
+import { detectHarnesses, HARNESS_META, HARNESSES, normalizeHarness } from "./drivers/index.mjs";
+import { PiRpcDriver } from "./drivers/pi-rpc-driver.mjs";
 import {
   getMaxConcurrentConfig,
   getQuotaTierConfig,
@@ -63,7 +67,7 @@ export const WORKER_DYNAMIC_TOOLS = Object.freeze([
   }),
   fnTool("swarm", "Inspect status/models, manage channels, or add/model/kill your own helpers.", {
     action: { type: "string", enum: ["status", "models", "add", "model", "channel", "kill"] },
-    name: S, brief: S, fork: S, model: S, role: S, channel: S, topic: S, reason: S, all: B,
+    name: S, brief: S, fork: S, harness: { type: "string", enum: [...HARNESSES] }, model: S, role: S, channel: S, topic: S, reason: S, all: B,
     n: I(1, MAX_CONCURRENT_LIMIT), tasks: { type: "array", items: S, minItems: 1, maxItems: MAX_CONCURRENT_LIMIT }, channels: { type: "array", items: S },
     workspace: { type: "string", enum: ["inherit", "worktree", "share"] },
     effort: { type: "string", enum: [...EFFORT_LEVELS] }, sandbox: { type: "string", enum: Object.keys(SANDBOX_RANK) },
@@ -88,20 +92,35 @@ function abortableSleep(ms, signal) {
   });
 }
 
+function backendFor(harness, pure) {
+  if (harness === "claude") return pure ? "claude-pure" : "claude-stream";
+  if (harness === "pi") return pure ? "pi-pure" : "pi-rpc";
+  if (harness === "omp") return pure ? "omp-pure" : "omp-rpc";
+  return pure ? "exec" : "app-server";
+}
+
 function buildWorkerInstructions(session, m) {
   const adder = m.addedBy || "coordinator";
+  const harness = m.harness || "codex";
+  const hLabel = HARNESS_META[harness]?.label || "Codex";
   const ws = m.workspace?.mode === "worktree"
     ? `Isolated Git worktree${m.autoWorktree ? " (auto-isolated)" : ""}: ${m.workspace.actualCwd} (branch: ${m.workspace.branch || "detached"}, base: ${m.workspace.baseCommit.slice(0, 8)}).`
     : `Shared workspace: ${m.workspace?.actualCwd || session.meta.cwd} (edit ONLY files assigned to you).`;
   if (m.pure) {
-    return `You are @${m.name}, a clean zero-memory Codex worker in swarm "${session.meta.title}". Added by: @${adder} | Sandbox: ${m.sandbox}
+    return `You are @${m.name}, a clean zero-memory ${hLabel} worker in swarm "${session.meta.title}". Added by: @${adder} | Sandbox: ${m.sandbox}
 ${ws}
 - Start immediately; skip redundant startup rituals. Never run interactive stdin loops, REPLs, python3 -i, for line in sys.stdin, stty, or pagers; use one-shot commands only.
 - Deliver a complete, evidence-backed final answer citing exact file paths, commands run, and results.`;
   }
-  return `You are @${m.name}, a worker in Codex Swarm "${session.meta.title}". Added by: @${adder} | Sandbox: ${m.sandbox} | Channels: ${m.channels.map((c) => `#${c}`).join(", ")}
+  const toolHint = harness === "claude"
+    ? "MCP tools: `mcp__swarm__post_message` (`post_message`), `mcp__swarm__read_board` (`read_board`), `mcp__swarm__swarm` (`swarm`)."
+    : "Tools: `post_message`, `read_board`, `swarm` (status, models, channels, adding/killing/modelling your own helpers).";
+  const roHint = m.sandbox === "read-only" && harness !== "codex"
+    ? "\n- Read-only mode: Bash and file-editing tools are disabled; use your native file reading/search tools (Read/Glob/Grep) directly and do NOT call Bash."
+    : "";
+  return `You are @${m.name}, a ${hLabel} worker in Swarm "${session.meta.title}". Added by: @${adder} | Sandbox: ${m.sandbox} | Channels: ${m.channels.map((c) => `#${c}`).join(", ")}
 ${ws}
-Tools: \`post_message\`, \`read_board\`, \`swarm\` (status, models, channels, adding/killing/modelling your own helpers).
+${toolHint}${roHint}
 - Start immediately; never post greetings and skip redundant startup rituals. Never run interactive stdin loops, REPLs, python3 -i, for line in sys.stdin, stty, or pagers; use one-shot commands only.
 - Tag ONLY the next peer (@peer) or @${adder} via \`post_message\`; prefix completion posts with \`[done]\`, then END your turn.
 - Ending your turn parks you at zero cost until @mentioned again; never poll \`read_board\`. Cite posts by \`#seq\`.
@@ -118,6 +137,20 @@ export class SwarmRuntime {
       codexBin: opts.codexBin, codexHome: opts.codexHome, onToolCall: (p) => this._handleDynamicToolCall(p),
     });
     if (opts.appServer && !opts.appServer.onToolCall) this.appServer.onToolCall = (p) => this._handleDynamicToolCall(p);
+    this.bridge = new BoardBridge({
+      onToolCall: (req) => this._handleWorkerToolCall(req.swarmId, req.workerName, req.tool, req.arguments),
+    });
+    this.drivers = {
+      claude: opts.claudeDriver || new ClaudeDriver({ claudeBin: opts.claudeBin }),
+      pi: opts.piDriver || new PiRpcDriver("pi", { piBin: opts.piBin }),
+      omp: opts.ompDriver || new PiRpcDriver("omp", { ompBin: opts.ompBin }),
+    };
+    this.binOverrides = {
+      codexBin: opts.codexBin || null,
+      claudeBin: opts.claudeBin || null,
+      piBin: opts.piBin || null,
+      ompBin: opts.ompBin || null,
+    };
     Object.assign(this, {
       threadIndex: new Map(), workers: new Map(), coordWaiters: new Map(),
       stallState: new Map(), stallTimers: new Map(), closed: false, _cachedModels: null,
@@ -186,16 +219,21 @@ export class SwarmRuntime {
     for (const [ev, fn] of Object.entries(listeners)) this.appServer.on(ev, fn);
   }
 
-  setTitle({ swarmId, contextId = null, title, cwd, newSwarm = false, quotaTier, defaultModel, defaultEffort, defaultPure, planPath }) {
+  setTitle({ swarmId, contextId = null, title, cwd, newSwarm = false, quotaTier, defaultHarness, defaultModel, defaultEffort, defaultPure, planPath }) {
     assert(typeof title === "string" && title.trim(), "title is required.");
     assert(!defaultEffort || EFFORT_LEVELS.has(defaultEffort), `Invalid defaultEffort "${defaultEffort}".`);
     assert(defaultPure === undefined || typeof defaultPure === "boolean", "defaultPure must be a boolean.");
+    const normHarness = defaultHarness !== undefined ? normalizeHarness(defaultHarness) : undefined;
     const activeId = !swarmId && !newSwarm ? this.board.getActiveSwarmId(contextId) : null;
     const active = activeId ? this.board.sessions.get(activeId) : null;
     const createNew = Boolean(newSwarm) || Boolean(active && cwd && path.resolve(cwd) !== path.resolve(active.meta.cwd));
-    const model = defaultModel !== undefined ? this._normModel(defaultModel) : undefined;
+    const effectiveDefaultHarness = normHarness ?? active?.meta?.defaultHarness ?? "codex";
+    const model = defaultModel !== undefined
+      ? (effectiveDefaultHarness === "codex" ? this._normModel(defaultModel) : (defaultModel ? String(defaultModel).trim() : null))
+      : undefined;
     return this.board.createOrRenameSwarm({
       swarmId, contextId, title, cwd, newSwarm: createNew, quotaTier,
+      ...(normHarness !== undefined ? { defaultHarness: normHarness } : {}),
       defaultModel: model, defaultEffort: defaultEffort ?? DEFAULT_EFFORT,
       ...(defaultPure !== undefined ? { defaultPure } : {}),
       planPath,
@@ -216,10 +254,20 @@ export class SwarmRuntime {
     return { quotaTier, maxConcurrent: maxConcurrentConfig.maxConcurrent, maxConcurrentConfig };
   }
 
-  async listModels({ all = false } = {}) {
+  getHarnesses() {
+    return detectHarnesses(this.binOverrides);
+  }
+
+  async listModels({ all = false, harness = null } = {}) {
+    const harnesses = this.getHarnesses();
+    if (harness) {
+      const h = normalizeHarness(harness);
+      if (h === "claude") return { ...this.drivers.claude.listModels({ all }), harnesses };
+      if (h === "pi" || h === "omp") return { ...(await this.drivers[h].listModels({ all })), harnesses };
+    }
     const res = await this.appServer.listModels({ all });
     if (!all && Array.isArray(res?.models) && res.models.length) this._cachedModels = res.models;
-    return res;
+    return { harness: "codex", ...res, harnesses };
   }
   getCachedModels() { return this._cachedModels || this._localModels().models; }
 
@@ -232,6 +280,7 @@ export class SwarmRuntime {
         if (m.state === "working" || m.retrying || queued) {
           fleet.push({
             swarmId: s.swarmId, swarmTitle: s.meta.title, name: m.name, state: m.state,
+            harness: m.harness || "codex",
             model: m.model, resolvedModel: m.resolvedModel, effort: m.effort, sandbox: m.sandbox,
             pure: Boolean(m.pure), autoWorktree: Boolean(m.autoWorktree), workspace: m.workspace,
             turns: m.turns || 0, retrying: Boolean(m.retrying), retryCount: m.retryCount || 0,
@@ -310,7 +359,7 @@ export class SwarmRuntime {
 
   addWorkers(swarmId, caller, args = {}) {
     const {
-      name, brief, n, tasks, fork, channels, workspace = "inherit", cwd, model, effort, sandbox, role,
+      name, brief, n, tasks, fork, channels, workspace = "inherit", cwd, harness, model, effort, sandbox, role,
       pure: explicitPure, allowSharedCheckout = false, contextId = null, profile = null,
     } = args;
     assert(typeof brief === "string" && brief.trim(), "brief is required.");
@@ -324,14 +373,16 @@ export class SwarmRuntime {
     assert(explicitPure === undefined || explicitPure === null || typeof explicitPure === "boolean", "pure must be a boolean.");
     assert(typeof allowSharedCheckout === "boolean", "allowSharedCheckout must be a boolean.");
 
-    // Validate pure + model/profile before auto-creating a swarm.
+    // Validate harness + pure + model/profile before auto-creating a swarm.
     const existingSwarmId = swarmId ?? this.board.getActiveSwarmId(contextId);
     const existingSession = existingSwarmId ? this.board.sessions.get(existingSwarmId) : null;
+    const preCaller = existingSession?.members?.[caller];
+    const preHarness = normalizeHarness(harness ?? (caller !== "coordinator" ? preCaller?.harness : null) ?? existingSession?.meta?.defaultHarness ?? "codex");
     const prePure = resolvePureMode({ explicit: explicitPure, swarm: existingSession?.meta });
     if (prePure) {
       assert(!profile, "Cannot combine pure=true (--ignore-user-config) with profile (-p).");
       assert(!fork, "Cannot fork into a pure=true zero-memory worker.");
-      if (model) {
+      if (preHarness === "codex" && model) {
         const norm = this._normModel(model);
         assert(
           !isRoutingGroupModel(norm),
@@ -353,6 +404,7 @@ export class SwarmRuntime {
     }
 
     const callerMember = session.members[caller];
+    const effectiveHarness = normalizeHarness(harness ?? (caller !== "coordinator" ? callerMember?.harness : null) ?? session.meta.defaultHarness ?? "codex");
     let wsMode = workspace === "share" ? "worktree" : workspace;
     assert(caller === "coordinator" || cwd === undefined, "Permission denied: workers cannot override cwd.");
     assert(wsMode === "inherit" || wsMode === "worktree", `Invalid workspace "${workspace}".`);
@@ -363,8 +415,9 @@ export class SwarmRuntime {
 
     const forkSource = fork ? session.members[fork] : null;
     if (fork) {
-      assert(fork !== "coordinator", "Cannot fork coordinator (only Codex worker threads can be forked). Reference #seq posts instead.");
-      assert(forkSource && !forkSource.killed && forkSource.threadId, `Fork source "@${fork}" must be a live worker with a Codex thread.`);
+      assert(fork !== "coordinator", "Cannot fork coordinator (only worker sessions can be forked). Reference #seq posts instead.");
+      assert(forkSource && !forkSource.killed && forkSource.threadId, `Fork source "@${fork}" must be a live worker with an active session.`);
+      assert((forkSource.harness || "codex") === effectiveHarness, `Cannot fork ${forkSource.harness || "codex"} worker "@${fork}" into harness "${effectiveHarness}".`);
       assert(!forkSource.pure, `Cannot fork pure zero-memory worker "@${fork}" (--ephemeral has no persistent rollout).`);
       assert(forkSource.state !== "working", `Cannot fork "@${fork}" while it is working.`);
     }
@@ -381,9 +434,12 @@ export class SwarmRuntime {
     const baseCwd = path.resolve(cwd || (caller !== "coordinator" ? callerMember?.workspace?.actualCwd : null) || session.meta.cwd);
     assert(fs.existsSync(baseCwd), `Working directory does not exist: ${baseCwd}`);
 
-    // Model resolution with pure routing-group guard.
-    let resolvedModel = model !== undefined ? this._normModel(model) : (session.meta.defaultModel || null);
-    if (pure) {
+    // Model resolution (only apply Codex aliases/routing-group checks to Codex workers; avoid leaking Codex defaultModel onto other harnesses).
+    const sameAsSwarmDefaultHarness = effectiveHarness === (session.meta.defaultHarness || "codex");
+    let resolvedModel = model !== undefined
+      ? (effectiveHarness === "codex" ? this._normModel(model) : (model ? String(model).trim() : null))
+      : (sameAsSwarmDefaultHarness ? (session.meta.defaultModel || null) : null);
+    if (pure && effectiveHarness === "codex") {
       if (model && isRoutingGroupModel(resolvedModel)) {
         throw new Error(`Routing group model "${resolvedModel}" cannot be used with pure=true (--ignore-user-config disables $CODEX_HOME/config.toml).`);
       }
@@ -437,9 +493,9 @@ export class SwarmRuntime {
     const batchHead = briefPosts.at(-1).seq;
     const created = specs.map((s, i) => {
       const rec = this.board.addMemberRecord(session.swarmId, {
-        name: s.name, label: role || null, group: s.group, addedBy: caller, forkParent: forkSource?.name || null,
+        name: s.name, label: role || null, group: s.group, harness: effectiveHarness, addedBy: caller, forkParent: forkSource?.name || null,
         model: resolvedModel, effort: resolvedEffort, sandbox: effectiveSandbox,
-        pure, backend: pure ? "exec" : "app-server", autoWorktree, allowSharedCheckout,
+        pure, backend: backendFor(effectiveHarness, pure), autoWorktree, allowSharedCheckout,
         channels: ["main", ...extraCh], workspace: workspaces[i], read_seq: batchHead,
       });
       const ws = this._ws(session.swarmId, rec.name);
@@ -463,8 +519,11 @@ export class SwarmRuntime {
       assert((m.state !== "working" && !m.retrying) || m.name === caller, `Cannot switch model of @${m.name} while it is ${m.retrying ? "retrying" : "working"}.`);
     }
     const hasModel = model !== undefined;
-    const normalized = hasModel ? (model ? this._normModel(model) : null) : undefined;
+    let lastNormalized;
     for (const m of targets) {
+      const h = m.harness || "codex";
+      const normalized = hasModel ? (model ? (h === "codex" ? this._normModel(model) : String(model).trim()) : null) : undefined;
+      lastNormalized = normalized;
       const hadError = Boolean(m.lastError), ws = this._ws(session.swarmId, m.name);
       const patch = { lastError: null, ...(hasModel ? { model: normalized } : {}), ...(effort !== undefined ? { effort: effort || null } : {}) };
       this.board.updateMember(session.swarmId, m.name, patch);
@@ -477,16 +536,24 @@ export class SwarmRuntime {
         this._scheduleWorker(session.swarmId, m.name);
       }
     }
-    return { swarmId: session.swarmId, updated: targets.map((m) => m.name), model: hasModel ? normalized : undefined, effort: effort !== undefined ? (effort || null) : undefined };
+    return { swarmId: session.swarmId, updated: targets.map((m) => m.name), model: hasModel ? lastNormalized : undefined, effort: effort !== undefined ? (effort || null) : undefined };
   }
 
   async _interruptActive(swarmId, m) {
-    const ws = this.workers.get(workerKey(swarmId, m.name));
+    const key = workerKey(swarmId, m.name);
+    const ws = this.workers.get(key);
     ws?.abort?.abort();
     const active = ws?.active;
     if (!active) return false;
-    if (!m.pure && active.turnId && m.threadId) await this.appServer.interruptTurn({ threadId: m.threadId, turnId: active.turnId }).catch(() => {});
-    else active.finish({ status: "interrupted", error: null });
+    const h = m.harness || "codex";
+    if (h === "codex") {
+      if (!m.pure && active.turnId && m.threadId) await this.appServer.interruptTurn({ threadId: m.threadId, turnId: active.turnId }).catch(() => {});
+      else active.finish({ status: "interrupted", error: null });
+    } else if (this.drivers[h]) {
+      await Promise.resolve(this.drivers[h].interrupt(key)).catch(() => {});
+    } else {
+      active.finish({ status: "interrupted", error: null });
+    }
     return true;
   }
 
@@ -506,6 +573,11 @@ export class SwarmRuntime {
       if (ws) { ws.wakeups.clear(); ws.initialPrompt = null; ws.modelReset = false; }
       await this._interruptActive(session.swarmId, m);
       ws?.active?.finish({ status: "interrupted", error: null });
+      this.bridge.revokeWorker(session.swarmId, m.name);
+      const h = m.harness || "codex";
+      if (h !== "codex" && this.drivers[h]) {
+        try { this.drivers[h].cleanupWorker(key, { sessionDir: session.dir, workerName: m.name }); } catch {}
+      }
       this.slots.release(key);
       if (m.workspace?.mode === "worktree") try { removeWorktree(m.workspace); } catch {}
       await this._tryDeleteThreadTree(session.swarmId, m);
@@ -527,6 +599,7 @@ export class SwarmRuntime {
     if (liveWorkers.length) await this.killWorkers(id, "coordinator", { name: "all" });
     for (const key of [...this.workers.keys()]) if (key.startsWith(`${id}:`)) this.workers.delete(key);
     for (const [tid, ref] of [...this.threadIndex.entries()]) if (ref.swarmId === id) this.threadIndex.delete(tid);
+    this.bridge.revokeSwarm(id);
     try { fs.rmSync(path.join(this.dataDir, "worktrees", id), { recursive: true, force: true }); } catch {}
     return this.board.deleteSwarm(id);
   }
@@ -543,7 +616,9 @@ export class SwarmRuntime {
       return void this.board.updateMember(swarmId, member.name, { threadPendingDelete: true });
     }
     const tid = member.threadId;
-    if (this.appServer.ready || this.appServer.loadedThreads.has(tid)) await this.appServer.deleteThread(tid).catch(() => {});
+    if ((member.harness || "codex") === "codex" && (this.appServer.ready || this.appServer.loadedThreads.has(tid))) {
+      await this.appServer.deleteThread(tid).catch(() => {});
+    }
     this.threadIndex.delete(tid);
     this.board.updateMember(swarmId, member.name, { threadId: null, threadPendingDelete: false });
     const parent = member.forkParent ? session.members[member.forkParent] : null;
@@ -643,12 +718,21 @@ export class SwarmRuntime {
         if (!ws.queuedAt) ws.queuedAt = nowIso();
         this._scheduleWorker(swarmId, w.name);
       };
-      if (!w.pure && w.state === "working" && ws.active?.turnId && !w.retrying && !ws.modelReset) {
+      const h = w.harness || "codex";
+      const steerText = `[Board update]\n${formatPosts([post])}`;
+      if (!w.pure && w.state === "working" && !w.retrying && !ws.modelReset && (h !== "codex" || ws.active?.turnId)) {
         this._lastRouting?.steered.push(w.name);
-        void this.appServer.steerTurn({ threadId: w.threadId, expectedTurnId: ws.active.turnId, text: `[Board update]\n${formatPosts([post])}` }).then(
-          () => { if (post.seq > (w.read_seq || 0)) this.board.updateMember(swarmId, w.name, { read_seq: post.seq }); },
-          enqueue
-        );
+        const markRead = () => { if (post.seq > (w.read_seq || 0)) this.board.updateMember(swarmId, w.name, { read_seq: post.seq }); };
+        if (h === "codex") {
+          void this.appServer.steerTurn({ threadId: w.threadId, expectedTurnId: ws.active.turnId, text: steerText }).then(markRead, enqueue);
+        } else if (this.drivers[h]) {
+          void Promise.resolve(this.drivers[h].steer(workerKey(swarmId, w.name), steerText)).then(
+            (ok) => (ok ? markRead() : enqueue()),
+            enqueue
+          );
+        } else {
+          enqueue();
+        }
       } else {
         const stats = this.slots.stats();
         const wasBusy = stats.active >= stats.max || Boolean(ws.loop);
@@ -721,9 +805,14 @@ export class SwarmRuntime {
       try {
         const liveM = this.board.sessions.get(swarmId)?.members[name];
         if (!liveM || liveM.killed || this.closed) return;
-        out = liveM.pure
-          ? await this._runPureTurn(session, liveM, ws, prompt)
-          : await this._runSingleTurn(session, liveM, ws, prompt);
+        const h = liveM.harness || "codex";
+        if (h === "codex") {
+          out = liveM.pure
+            ? await this._runPureTurn(session, liveM, ws, prompt)
+            : await this._runSingleTurn(session, liveM, ws, prompt);
+        } else {
+          out = await this._runExternalHarnessTurn(session, liveM, ws, prompt);
+        }
         if (out.firstProgressAt && !firstProgressAt) firstProgressAt = out.firstProgressAt;
         commandCount += out.commandCount || 0;
         startupRitualCount += out.startupRitualCount || 0;
@@ -742,7 +831,8 @@ export class SwarmRuntime {
           workerName: name,
           turn: fresh.turns || 1,
           threadId: fresh.threadId || null,
-          backend: fresh.pure ? "exec" : "app-server",
+          harness: fresh.harness || "codex",
+          backend: fresh.backend || backendFor(fresh.harness || "codex", fresh.pure),
           pure: Boolean(fresh.pure),
           model: fresh.resolvedModel || fresh.model || null,
           effort: fresh.effort || DEFAULT_EFFORT,
@@ -802,6 +892,114 @@ export class SwarmRuntime {
       emitTelemetry("failed", cls.kind || cls.code);
       return;
     }
+  }
+
+  async _runExternalHarnessTurn(session, member, ws, text) {
+    const swarmId = session.swarmId;
+    const name = member.name;
+    const harness = member.harness || "codex";
+    const driver = this.drivers[harness];
+    assert(driver, `Unsupported harness "${harness}".`);
+    const key = workerKey(swarmId, name);
+    const cwd = member.workspace?.actualCwd || session.meta.cwd;
+    const instructions = buildWorkerInstructions(session, member);
+    const hLabel = HARNESS_META[harness]?.label || harness;
+
+    let bridgeSocketPath = null;
+    let bridgeToken = null;
+    if (!member.pure) {
+      bridgeSocketPath = await this.bridge.ensureStarted();
+      bridgeToken = this.bridge.issueToken(swarmId, name);
+    }
+
+    const forkParentThreadId = !member.threadId && member.forkParent
+      ? (session.members[member.forkParent]?.threadId || null)
+      : null;
+    const modelReset = Boolean(ws.modelReset);
+    ws.modelReset = false;
+
+    const active = {
+      swarmId, name, harness, threadId: member.threadId || null, turnId: `${harness}-${Date.now()}`,
+      postedDuringTurn: false, progressItems: 0, commandCount: 0, startupRitualCount: 0,
+      interactiveHangSuspected: false, firstProgressAt: null, turnUsage: null,
+      deltas: new Map(), lastItemId: null, finalAnswer: "", lastAgentText: "",
+      finish: () => { ws.abort?.abort(); },
+    };
+    ws.active = active;
+    this.board.updateMember(swarmId, name, {
+      state: "working", retrying: false, nextRetryAt: null, queueReason: null,
+      turns: (member.turns || 0) + 1,
+      lastActivity: `Starting ${member.pure ? "pure " : ""}${hLabel}...`,
+    });
+
+    const res = await driver.runTurn({
+      workerKey: key,
+      sessionDir: session.dir,
+      workerName: name,
+      cwd,
+      sandbox: member.sandbox,
+      model: member.model || null,
+      effort: member.effort || DEFAULT_EFFORT,
+      pure: Boolean(member.pure),
+      prompt: text,
+      instructions,
+      threadId: member.threadId || null,
+      forkParentThreadId,
+      modelReset,
+      bridgeSocketPath,
+      bridgeToken,
+      signal: ws.abort?.signal,
+      onEvent: (ev) => {
+        if (ev.type === "threadStarted" && ev.threadId) {
+          active.threadId = ev.threadId;
+          if (!member.pure) this.threadIndex.set(ev.threadId, { swarmId, name });
+          this.board.updateMember(swarmId, name, {
+            threadId: ev.threadId,
+            ...(ev.model ? { resolvedModel: ev.model } : {}),
+          });
+        } else if (ev.type === "resolvedModel" && ev.model) {
+          this.board.updateMember(swarmId, name, { resolvedModel: ev.model });
+        } else if (ev.type === "delta" && typeof ev.delta === "string") {
+          const now = nowIso();
+          if (!active.firstProgressAt) active.firstProgressAt = now;
+          const id = ev.itemId || "_default";
+          const next = (active.deltas.get(id) || "") + ev.delta;
+          active.deltas.set(id, next);
+          active.lastItemId = id;
+          const line = next.trim().split(/\r?\n/).at(-1)?.slice(0, 110);
+          const m = this._memberOf(active);
+          if (m) {
+            if (line) m.lastActivity = line;
+            m.lastProgressAt = now;
+          }
+        } else if (ev.type === "usage" && ev.usage) {
+          active.turnUsage = ev.usage;
+          this.board.updateMember(swarmId, name, { usage: ev.usage, usageReported: true, usageComplete: true });
+        } else if (ev.type === "item") {
+          this._onItemEvent(active, ev.phase, ev.item);
+        }
+      },
+    });
+
+    if (res.threadId && res.threadId !== active.threadId) {
+      if (!member.pure) this.threadIndex.set(res.threadId, { swarmId, name });
+      this.board.updateMember(swarmId, name, { threadId: res.threadId });
+    }
+    if (res.resolvedModel) {
+      this.board.updateMember(swarmId, name, { resolvedModel: res.resolvedModel });
+    }
+    return {
+      status: res.status || "failed",
+      error: res.error || null,
+      postedDuringTurn: active.postedDuringTurn,
+      progressItems: active.progressItems,
+      firstProgressAt: active.firstProgressAt,
+      commandCount: active.commandCount,
+      startupRitualCount: active.startupRitualCount,
+      interactiveHangSuspected: active.interactiveHangSuspected,
+      usage: res.usage || active.turnUsage,
+      finalAnswer: res.finalAnswer || active.finalAnswer || active.lastAgentText || [...active.deltas.values()].join(""),
+    };
   }
 
   async _runPureTurn(session, member, ws, text) {
@@ -927,28 +1125,39 @@ export class SwarmRuntime {
       const changes = (item.changes || []).map((c) => ({ path: c.path, kind: c.kind, diff: String(c.diff || "").slice(0, 3000) }));
       if (m) m.lastActivity = `Edited ${changes.map((c) => c.path).join(", ").slice(0, 90)}`;
       log({ type: "fileChange", status: item.status, changes });
-    } else if (item.type === "dynamicToolCall" && phase === "completed") {
-      log({ type: "dynamicToolCall", tool: item.tool, arguments: item.arguments, status: item.status, success: item.success, contentItems: item.contentItems });
+    } else if (item.type === "dynamicToolCall") {
+      const a = item.arguments || {};
+      const detail = a.file_path || a.path || a.pattern || a.query || a.text || "";
+      if (m) m.lastActivity = `${item.tool || "tool"}${detail ? `: ${String(detail).replace(/\s+/g, " ").slice(0, 80)}` : ""}`;
+      if (phase === "completed") {
+        log({ type: "dynamicToolCall", tool: item.tool, arguments: item.arguments, status: item.status, success: item.success, contentItems: item.contentItems });
+      }
     }
   }
 
   async _handleDynamicToolCall(params) {
-    const ref = this.threadIndex.get(params?.threadId), worker = ref && this.board.sessions.get(ref.swarmId)?.members[ref.name];
+    const ref = this.threadIndex.get(params?.threadId);
+    if (!ref) return { success: false, text: "Unknown or killed worker thread." };
+    return this._handleWorkerToolCall(ref.swarmId, ref.name, params.tool, params.arguments);
+  }
+
+  async _handleWorkerToolCall(swarmId, name, tool, rawArgs) {
+    const worker = this.board.sessions.get(swarmId)?.members[name];
     if (!worker || worker.killed) return { success: false, text: "Unknown or killed worker thread." };
-    const { swarmId, name } = ref, args = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
+    const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
     const ok = (data) => ({ success: true, text: JSON.stringify(data) });
     try {
-      if (params.tool === "post_message") {
+      if (tool === "post_message") {
         const r = this.postMessage(swarmId, { agent: name, channel: args.channel, text: args.text });
         const active = this.workers.get(workerKey(swarmId, name))?.active;
         if (active) active.postedDuringTurn = true;
         return ok({ seq: r.post.seq, channel: r.post.channel, woken: r.woken, steered: r.steered, queued: r.queued });
       }
-      if (params.tool === "read_board") return ok(this.readBoard(swarmId, { ...args, viewer: name }));
-      if (params.tool === "swarm") {
+      if (tool === "read_board") return ok(this.readBoard(swarmId, { ...args, viewer: name }));
+      if (tool === "swarm") {
         const handlers = {
           status: () => this.getStatus(swarmId),
-          models: () => this.listModels({ all: Boolean(args.all) }),
+          models: () => this.listModels({ all: Boolean(args.all), harness: args.harness }),
           add: () => { const r = this.addWorkers(swarmId, name, args); return { added: r.members.map((m) => m.name), channel: r.channel, autoWorktree: r.autoWorktree, briefSeqs: r.briefSeqs }; },
           kill: () => this.killWorkers(swarmId, name, { name: args.name }),
           model: () => this.switchModel(swarmId, name, args),
@@ -957,7 +1166,7 @@ export class SwarmRuntime {
         assert(Object.hasOwn(handlers, args.action), `Permission denied: workers cannot invoke swarm action "${args.action}".`);
         return ok(await handlers[args.action]());
       }
-      return { success: false, text: `Unknown dynamic tool "${params.tool}".` };
+      return { success: false, text: `Unknown dynamic tool "${tool}".` };
     } catch (err) { return { success: false, text: `Error: ${err.message}` }; }
   }
 
@@ -1087,6 +1296,10 @@ export class SwarmRuntime {
     for (const waiters of this.coordWaiters.values()) for (const fn of [...waiters]) fn();
     this.coordWaiters.clear();
     this.slots.releaseAllLocal();
-    await this.appServer.close();
+    await Promise.allSettled([
+      this.bridge.close(),
+      this.appServer.close(),
+      ...Object.values(this.drivers).map((d) => d.close()),
+    ]);
   }
 }
