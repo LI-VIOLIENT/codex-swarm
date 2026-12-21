@@ -2,13 +2,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export const HARNESSES = Object.freeze(["codex", "claude", "pi", "omp"]);
+export const HARNESSES = Object.freeze(["codex", "claude", "pi", "omp", "dsh"]);
 
 export const HARNESS_META = Object.freeze({
   codex: { id: "codex", label: "Codex", bin: "codex", envBin: "CODEX_BIN" },
   claude: { id: "claude", label: "Claude", bin: "claude", envBin: "CLAUDE_BIN" },
   pi: { id: "pi", label: "Pi", bin: "pi", envBin: "PI_BIN" },
   omp: { id: "omp", label: "OMP", bin: "omp", envBin: "OMP_BIN" },
+  dsh: { id: "dsh", label: "DSH", bin: "dsh", envBin: "DSH_BIN" },
 });
 
 const HARNESS_ALIASES = Object.freeze({
@@ -24,6 +25,9 @@ const HARNESS_ALIASES = Object.freeze({
   omp: "omp",
   "oh-my-pi": "omp",
   ohmypi: "omp",
+  dsh: "dsh",
+  deepseek: "dsh",
+  "deepseek-harness": "dsh",
 });
 
 export function normalizeHarness(raw, fallback = "codex") {
@@ -38,7 +42,7 @@ export function normalizeHarness(raw, fallback = "codex") {
 export function normalizeEffortForHarness(harness, effort) {
   const e = typeof effort === "string" ? effort.trim().toLowerCase() : "medium";
   if (!e) return "medium";
-  if (harness === "claude") {
+  if (harness === "claude" || harness === "dsh") {
     if (e === "ultra") return "max";
     if (["low", "medium", "high", "xhigh", "max"].includes(e)) return e;
     return "medium";

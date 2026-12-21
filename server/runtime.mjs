@@ -13,6 +13,7 @@ import {
 import { BoardBridge } from "./board-bridge.mjs";
 import { BoardStore, validateChannel, validateName } from "./board.mjs";
 import { ClaudeDriver } from "./drivers/claude-driver.mjs";
+import { DshDriver } from "./drivers/dsh-driver.mjs";
 import { detectHarnesses, HARNESS_META, HARNESSES, normalizeHarness } from "./drivers/index.mjs";
 import { PiRpcDriver } from "./drivers/pi-rpc-driver.mjs";
 import {
@@ -96,6 +97,7 @@ function backendFor(harness, pure) {
   if (harness === "claude") return pure ? "claude-pure" : "claude-stream";
   if (harness === "pi") return pure ? "pi-pure" : "pi-rpc";
   if (harness === "omp") return pure ? "omp-pure" : "omp-rpc";
+  if (harness === "dsh") return pure ? "dsh-pure" : "dsh-headless";
   return pure ? "exec" : "app-server";
 }
 
@@ -112,10 +114,10 @@ ${ws}
 - Start immediately; skip redundant startup rituals. Never run interactive stdin loops, REPLs, python3 -i, for line in sys.stdin, stty, or pagers; use one-shot commands only.
 - Deliver a complete, evidence-backed final answer citing exact file paths, commands run, and results.`;
   }
-  const toolHint = harness === "claude"
+  const toolHint = (harness === "claude" || harness === "dsh")
     ? "MCP tools: `mcp__swarm__post_message` (`post_message`), `mcp__swarm__read_board` (`read_board`), `mcp__swarm__swarm` (`swarm`)."
     : "Tools: `post_message`, `read_board`, `swarm` (status, models, channels, adding/killing/modelling your own helpers).";
-  const roHint = m.sandbox === "read-only" && harness !== "codex"
+  const roHint = m.sandbox === "read-only" && harness !== "codex" && harness !== "dsh"
     ? "\n- Read-only mode: Bash and file-editing tools are disabled; use your native file reading/search tools (Read/Glob/Grep) directly and do NOT call Bash."
     : "";
   return `You are @${m.name}, a ${hLabel} worker in Swarm "${session.meta.title}". Added by: @${adder} | Sandbox: ${m.sandbox} | Channels: ${m.channels.map((c) => `#${c}`).join(", ")}
@@ -144,12 +146,14 @@ export class SwarmRuntime {
       claude: opts.claudeDriver || new ClaudeDriver({ claudeBin: opts.claudeBin }),
       pi: opts.piDriver || new PiRpcDriver("pi", { piBin: opts.piBin }),
       omp: opts.ompDriver || new PiRpcDriver("omp", { ompBin: opts.ompBin }),
+      dsh: opts.dshDriver || new DshDriver({ dshBin: opts.dshBin }),
     };
     this.binOverrides = {
       codexBin: opts.codexBin || null,
       claudeBin: opts.claudeBin || null,
       piBin: opts.piBin || null,
       ompBin: opts.ompBin || null,
+      dshBin: opts.dshBin || null,
     };
     Object.assign(this, {
       threadIndex: new Map(), workers: new Map(), coordWaiters: new Map(),
@@ -254,8 +258,14 @@ export class SwarmRuntime {
     return { quotaTier, maxConcurrent: maxConcurrentConfig.maxConcurrent, maxConcurrentConfig };
   }
 
-  getHarnesses() {
-    return detectHarnesses(this.binOverrides);
+  getHarnesses({ fresh = false } = {}) {
+    const now = Date.now();
+    if (!fresh && this._harnessesCache && now - this._harnessesCache.at < 30_000) {
+      return this._harnessesCache.value;
+    }
+    const value = detectHarnesses(this.binOverrides);
+    this._harnessesCache = { at: now, value };
+    return value;
   }
 
   async listModels({ all = false, harness = null } = {}) {
@@ -263,6 +273,7 @@ export class SwarmRuntime {
     if (harness) {
       const h = normalizeHarness(harness);
       if (h === "claude") return { ...this.drivers.claude.listModels({ all }), harnesses };
+      if (h === "dsh") return { ...this.drivers.dsh.listModels({ all }), harnesses };
       if (h === "pi" || h === "omp") return { ...(await this.drivers[h].listModels({ all })), harnesses };
     }
     const res = await this.appServer.listModels({ all });
@@ -416,6 +427,7 @@ export class SwarmRuntime {
     const forkSource = fork ? session.members[fork] : null;
     if (fork) {
       assert(fork !== "coordinator", "Cannot fork coordinator (only worker sessions can be forked). Reference #seq posts instead.");
+      assert(effectiveHarness !== "dsh", 'Harness "dsh" does not support session fork; add a fresh worker and reference #seq posts instead.');
       assert(forkSource && !forkSource.killed && forkSource.threadId, `Fork source "@${fork}" must be a live worker with an active session.`);
       assert((forkSource.harness || "codex") === effectiveHarness, `Cannot fork ${forkSource.harness || "codex"} worker "@${fork}" into harness "${effectiveHarness}".`);
       assert(!forkSource.pure, `Cannot fork pure zero-memory worker "@${fork}" (--ephemeral has no persistent rollout).`);
@@ -937,6 +949,7 @@ export class SwarmRuntime {
       sessionDir: session.dir,
       workerName: name,
       cwd,
+      workspace: member.workspace,
       sandbox: member.sandbox,
       model: member.model || null,
       effort: member.effort || DEFAULT_EFFORT,

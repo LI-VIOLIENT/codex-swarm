@@ -11,7 +11,7 @@
     "type": "git",
     "url": "https://github.com/LI-VIOLIENT/codex-swarm"
   },
-  "description": "Zero-DAG multi-harness swarm orchestration for Codex, Claude Code, Pi, and Oh My Pi (OMP) workers on one shared #seq board, with area channels, live Board Bridge tools, thread/session forking, model/effort hot-swap, pure zero-memory mode, automatic Git worktree write isolation, cross-process 1-64 concurrency control, structured telemetry, and a session-bound live dashboard.",
+  "description": "Zero-DAG multi-harness swarm orchestration for Codex, Claude Code, Pi, Oh My Pi (OMP), and DeepSeek Harness (DSH) workers on one shared #seq board, with area channels, live Board Bridge tools, thread/session forking, model/effort hot-swap, pure zero-memory mode, automatic Git worktree write isolation, cross-process 1-64 concurrency control, structured telemetry, and a session-bound live dashboard.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Run a Codex swarm with parallel investigators and a verifier on the board to audit this repository",

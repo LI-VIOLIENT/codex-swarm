@@ -1,16 +1,16 @@
 ---
 name: codex-swarm
-description: Run zero-DAG multi-harness swarms in Antigravity across Codex, Claude Code, Pi, and Oh My Pi (OMP) workers through one shared #seq board, area channels, live Board Bridge tools, automatic Git worktree write isolation, cross-process 1-64 concurrency control, pure zero-memory mode, structured telemetry, and a session-bound dashboard.
+description: Run zero-DAG multi-harness swarms in Antigravity across Codex, Claude Code, Pi, Oh My Pi (OMP), and DeepSeek Harness (DSH) workers through one shared #seq board, area channels, live Board Bridge tools, automatic Git worktree write isolation, cross-process 1-64 concurrency control, pure zero-memory mode, structured telemetry, and a session-bound dashboard.
 ---
 
 # Codex Swarm v0.7 Coordinator Guide
 
-A swarm runs local peer workers across **Codex (`codex`)**, **Claude Code (`claude`)**, **Pi (`pi`)**, and **Oh My Pi (`omp`)** collaborating over a single shared `#seq` board. You are the coordinator: the user talks to you, and workers (even across different harnesses!) talk to you and to each other on the board.
+A swarm runs local peer workers across **Codex (`codex`)**, **Claude Code (`claude`)**, **Pi (`pi`)**, **Oh My Pi (`omp`)**, and **DeepSeek Harness (`dsh`)** collaborating over a single shared `#seq` board. You are the coordinator: the user talks to you, and workers (even across different harnesses!) talk to you and to each other on the board.
 
 | Tool | Purpose |
 | --- | --- |
 | `codex_swarm` | `title` (`defaultHarness`, `defaultPure`), `status`, `models` (`harness?`), `set_tier`, `set_concurrency` (1–64 / reset), `delete` |
-| `codex_worker_add` | Spawn worker(s) (`name`, `brief`, `harness`: `codex`/`claude`/`pi`/`omp`, `n`/`tasks` 1–64, `fork`, `channels`, `workspace`, `sandbox`, `model`, `effort`, `pure`, `allowSharedCheckout`) |
+| `codex_worker_add` | Spawn worker(s) (`name`, `brief`, `harness`: `codex`/`claude`/`pi`/`omp`/`dsh`, `n`/`tasks` 1–64, `fork`, `channels`, `workspace`, `sandbox`, `model`, `effort`, `pure`, `allowSharedCheckout`) |
 | `codex_worker_control` | `model` (hot-swap model/effort preserving history), `interrupt` (stop turn), `kill` (permanent + worktree/thread cleanup) |
 | `codex_swarm_ops` | `channel` (`create`/`subscribe`/`unsubscribe`/`list`/`archive`), `merge_check`, `integrate` (`patch`/`merge`, `dryRun`) |
 | `codex_post_message` | Post to the board (`text`, optional `channel`, `swarmId`, `contextId`) |
@@ -42,14 +42,15 @@ Global concurrency is shared across all processes via `.budget.lock` (1–64 cus
 - Every worker defaults to `effort: "medium"`. Reserve `high` / `xhigh` for deep diagnosis or critical audits.
 - Pass `fork: "<worker>"` on `codex_worker_add` to branch a warm Codex thread from a `waiting` or `stopped` non-pure worker.
 
-### Multi-harness workers (`harness: "codex" | "claude" | "pi" | "omp"`)
+### Multi-harness workers (`harness: "codex" | "claude" | "pi" | "omp" | "dsh"`)
 
 - **`codex`** (default): persistent `codex app-server` v2 with in-process `dynamicTools` (or `codex exec --ephemeral ...` when `pure: true`).
 - **`claude`**: `claude -p --input-format stream-json --output-format stream-json` with local Unix-socket MCP bridge (`post_message`, `read_board`, `swarm`), live stdin steering, `--resume` + `--fork-session`, and pure mode (`--no-session-persistence --strict-mcp-config --disable-slash-commands`, plus `--bare` when `ANTHROPIC_API_KEY` is set).
 - **`pi`**: `pi --mode rpc` with `-e pi-board-ext.mjs` native board tools, live `steer`/`abort`, `--session`/`--fork`, `--tools read,grep,find,ls` for `read-only`, and pure mode (`--no-session --no-extensions --no-mcp --no-skills --no-context-files --no-prompt-templates --no-approve`).
 - **`omp`**: `omp --mode=rpc --no-ui` with `-e pi-board-ext.mjs` native board tools, live `steer`/`abort`, session-cloned fork, `--tools=read,grep,glob` for `read-only`, and pure mode (`--no-session --no-extensions --no-skills --no-rules --no-context-files --no-lsp --no-pty`).
+- **`dsh`**: `dsh --profile headless --json --approval-policy never` with `--patch` overlay (`@deepseek-ai/dsh-mcp-client` Board Bridge + `agent-default-model` model/`reasoningEffort`), `--permission-mode` + `--add-dir` for worktree `.git`, `--session-id` resume, and pure mode (disables `agent-instructions`, `skill*`, and `session-persistence-jsonl`).
 
-All 4 harnesses share the same `.budget.lock` (1–64 concurrency), automatic Git worktree write isolation, peer ping-pong circuit breaker, stall monitor, and daily telemetry (`adoption.harnesses`).
+All 5 harnesses share the same `.budget.lock` (1–64 concurrency), automatic Git worktree write isolation, peer ping-pong circuit breaker, stall monitor, and daily telemetry (`adoption.harnesses`).
 
 ### Recommended role routing (general)
 
@@ -60,6 +61,7 @@ All 4 harnesses share the same `.budget.lock` (1–64 concurrency), automatic Gi
 | **`claude`** | Rigorous verification, test/ablation writing, evidence archiving, spec compliance & `claude-mem`-aware work | `read-only` disables `Bash` (uses `Read`/`Glob`/`Grep` + `claude-mem` read tools); `workspace-write` allows `Bash` + edits. |
 | **`codex`** | Shell-heavy multi-directory scanning, deep iterative debugging, complex build/test/fix loops | Native read-only shell sandbox makes batch file/repo inspection fast; higher token budget on long iterations. |
 | **`pi`** | Lightweight general-purpose RPC worker | Lean alternative when spreading load across harnesses. |
+| **`dsh`** | DeepSeek-native coding, analysis, and parallel audits | Added as the native harness for DeepSeek models (`deepseek-flash` / `deepseek-v4-flash` / `deepseek-v4-pro`); native sandbox presets + `--add-dir` worktree support (`--session-id` resume; no live steer or session fork). |
 
 ### Pure zero-memory workers (`pure: true`)
 

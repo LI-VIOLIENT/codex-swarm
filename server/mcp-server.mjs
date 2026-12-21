@@ -39,7 +39,7 @@ const toolDef = (name, description, properties, required, extra) => ({
 export const TOOLS = [
   toolDef(
     "codex_swarm",
-    "Manage a multi-harness swarm session (codex, claude, pi, omp): title (create/rename with cwd, contextId, defaultHarness, defaultModel, defaultEffort='medium', defaultPure, tier), status (roster/slots or listAll), models (list models/harnesses, pass harness='codex'|'claude'|'pi'|'omp'), set_tier (resets custom cap), set_concurrency (1..64 or reset=true), or delete (remove swarm + worktrees/threads).",
+    "Manage a multi-harness swarm session (codex, claude, pi, omp, dsh): title (create/rename with cwd, contextId, defaultHarness, defaultModel, defaultEffort='medium', defaultPure, tier), status (roster/slots or listAll), models (list models/harnesses, pass harness='codex'|'claude'|'pi'|'omp'|'dsh'), set_tier (resets custom cap), set_concurrency (1..64 or reset=true), or delete (remove swarm + worktrees/threads).",
     {
       action: { type: "string", enum: ["title", "status", "models", "set_tier", "set_concurrency", "delete"] },
       swarmId: S, contextId: S, title: S, cwd: S, newSwarm: B,
@@ -51,7 +51,7 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_worker_add",
-    `Add worker(s) to a swarm using harness='codex'|'claude'|'pi'|'omp' (default swarm defaultHarness or 'codex'; supports single, n copies 1..${MAX_CONCURRENT_LIMIT}, tasks array/newline list, or same-harness fork). Default effort='medium'. Concurrent Git writers auto-isolate into managed worktrees across all harnesses; non-Git writers serialize automatically (override with allowSharedCheckout=true). Set pure=true for clean zero-memory one-shot mode.`,
+    `Add worker(s) to a swarm using harness='codex'|'claude'|'pi'|'omp'|'dsh' (default swarm defaultHarness or 'codex'; supports single, n copies 1..${MAX_CONCURRENT_LIMIT}, tasks array/newline list, or same-harness fork). Default effort='medium'. Concurrent Git writers auto-isolate into managed worktrees across all harnesses; non-Git writers serialize automatically (override with allowSharedCheckout=true). Set pure=true for clean zero-memory one-shot mode.`,
     {
       swarmId: S, contextId: S, name: S, brief: S, role: S, cwd: S,
       harness: S, n: I(1, MAX_CONCURRENT_LIMIT), tasks: S, fork: S, channels: S,
@@ -120,7 +120,7 @@ export const TOOLS = [
     }
   ),
   toolDef("app_get_state", "Fetch dashboard state snapshot (app-only).", { swarmId: S, contextId: S, swarmLimit: I(1, 200) }, null, { _meta: APP_ONLY }),
-  toolDef("app_read_worker", "Fetch live streaming output, transcript, and Git snapshot for one worker (app-only).", { swarmId: S, name: S }, ["name"], { _meta: APP_ONLY }),
+  toolDef("app_read_worker", "Fetch live streaming output, transcript, and optional Git snapshot for one worker (app-only).", { swarmId: S, name: S, includeGit: B }, ["name"], { _meta: APP_ONLY }),
   toolDef("app_post_message", "Post a coordinator board message from the dashboard UI (app-only).", { swarmId: { type: "string", minLength: 1 }, channel: S, text: S }, ["swarmId", "text"], { _meta: APP_ONLY }),
   toolDef("app_worker_action", "Kill, interrupt, or hot-swap model/effort for a worker from the dashboard UI (app-only).", {
     swarmId: { type: "string", minLength: 1 },
@@ -146,10 +146,17 @@ function parseDataDirArg(argv) {
   return undefined;
 }
 
+let _cachedDashboardHtml = { path: null, mtimeMs: -1, text: null };
 function loadDashboardHtml() {
   const htmlPath = process.env.CODEX_SWARM_APP_HTML || path.join(PLUGIN_ROOT, "ui", "dist", "dashboard.html");
   if (!fs.existsSync(htmlPath)) throw new Error(`Dashboard HTML not found at ${htmlPath}. Run 'npm run build' in ui/.`);
-  return fs.readFileSync(htmlPath, "utf8");
+  const st = fs.statSync(htmlPath);
+  if (_cachedDashboardHtml.path === htmlPath && _cachedDashboardHtml.mtimeMs === st.mtimeMs && _cachedDashboardHtml.text !== null) {
+    return _cachedDashboardHtml.text;
+  }
+  const text = fs.readFileSync(htmlPath, "utf8");
+  _cachedDashboardHtml = { path: htmlPath, mtimeMs: st.mtimeMs, text };
+  return text;
 }
 
 function computeUsageSummary(members) {
@@ -260,11 +267,13 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
   };
 }
 
-export function buildWorkerDetail(runtime, { swarmId, name } = {}) {
+export function buildWorkerDetail(runtime, { swarmId, name, includeGit = true } = {}) {
   const session = runtime.board.resolveSwarm(swarmId), member = session.members[name];
   if (!member) throw new Error(`Member "@${name}" not found in swarm "${session.swarmId}".`);
   let git = null;
-  try { git = captureGitSnapshot(member.workspace || session.meta.cwd); } catch {}
+  if (includeGit !== false) {
+    try { git = captureGitSnapshot(member.workspace || session.meta.cwd); } catch {}
+  }
   const { threadId: _t, threadPendingDelete: _p, ...safe } = member;
   return {
     swarmId: session.swarmId,
@@ -499,7 +508,7 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
       return { text: `State (${state.slots.active}/${state.slots.max} slots)`, structuredContent: state };
     }
     case "app_read_worker": {
-      const detail = buildWorkerDetail(runtime, { swarmId: args.swarmId, name: args.name });
+      const detail = buildWorkerDetail(runtime, { swarmId: args.swarmId, name: args.name, includeGit: args.includeGit });
       return { text: `Worker @${detail.member.name} [${detail.member.state}]`, structuredContent: detail };
     }
     case "app_post_message": {
