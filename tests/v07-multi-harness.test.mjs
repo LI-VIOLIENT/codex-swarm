@@ -426,3 +426,57 @@ test("7. channel #prefix normalization, Codex effort fallback, and Claude/OMP re
     fs.rmSync(fakeCodexHome, { recursive: true, force: true });
   }
 });
+
+test("8. default effort: omp=max, other harnesses=medium, harness switch never leaks defaultEffort", async () => {
+  const dataDir = mkTmp("cs-v07-effort-");
+  const binDir = mkTmp("cs-v07-effort-bin-");
+  const workDir = mkTmp("cs-v07-effort-wd-");
+  const rt = makeRuntime(dataDir, binDir);
+  try {
+    const meta = rt.setTitle({ title: "Effort Defaults", cwd: workDir, contextId: "ctx-effort", defaultHarness: "omp" });
+    assert.equal(meta.defaultHarness, "omp");
+    assert.equal(meta.defaultEffort, "max");
+    const swarmId = meta.swarmId;
+
+    const ompAdded = rt.addWorkers(swarmId, "coordinator", { name: "e-omp", harness: "omp", brief: "effort probe [[REPLY:@coordinator omp-ok]]" });
+    assert.equal(ompAdded.members[0].effort, "max");
+    // Switching harness on codex_worker_add must not leak the omp swarm's defaultEffort ("max").
+    const codexAdded = rt.addWorkers(swarmId, "coordinator", { name: "e-codex", harness: "codex", brief: "effort probe [[REPLY:@coordinator codex-ok]]" });
+    assert.equal(codexAdded.members[0].effort, "medium");
+    const piAdded = rt.addWorkers(swarmId, "coordinator", { name: "e-pi", harness: "pi", brief: "effort probe [[REPLY:@coordinator pi-ok]]" });
+    assert.equal(piAdded.members[0].effort, "medium");
+    const claudeAdded = rt.addWorkers(swarmId, "coordinator", { name: "e-claude", harness: "claude", brief: "effort probe [[REPLY:@coordinator claude-ok]]" });
+    assert.equal(claudeAdded.members[0].effort, "medium");
+    const highAdded = rt.addWorkers(swarmId, "coordinator", { name: "e-high", harness: "omp", effort: "high", brief: "effort probe [[REPLY:@coordinator high-ok]]" });
+    assert.equal(highAdded.members[0].effort, "high");
+
+    const meta2 = rt.setTitle({ title: "Codex Default", cwd: workDir, contextId: "ctx-effort-2", newSwarm: true, defaultHarness: "codex" });
+    assert.equal(meta2.defaultHarness, "codex");
+    assert.equal(meta2.defaultEffort, "medium");
+    const ompFromCodex = rt.addWorkers(meta2.swarmId, "coordinator", { name: "e-omp2", harness: "omp", brief: "effort probe [[REPLY:@coordinator omp2-ok]]" });
+    assert.equal(ompFromCodex.members[0].effort, "max");
+    const codexFromCodex = rt.addWorkers(meta2.swarmId, "coordinator", { name: "e-codex2", harness: "codex", brief: "effort probe [[REPLY:@coordinator codex2-ok]]" });
+    assert.equal(codexFromCodex.members[0].effort, "medium");
+
+    await waitFor(() => {
+      const s1 = rt.board.sessions.get(swarmId);
+      const s2 = rt.board.sessions.get(meta2.swarmId);
+      return ["e-omp", "e-codex", "e-pi", "e-claude", "e-high"].every((n) => s1.members[n].state === "waiting" && s1.members[n].turns >= 1)
+        && ["e-omp2", "e-codex2"].every((n) => s2.members[n].state === "waiting" && s2.members[n].turns >= 1);
+    }, 15_000);
+
+    // Renaming by swarmId without changing defaultHarness must preserve existing defaultEffort.
+    const renamedOmp = rt.setTitle({ swarmId, title: "Effort Defaults Renamed" });
+    assert.equal(renamedOmp.title, "Effort Defaults Renamed");
+    assert.equal(renamedOmp.defaultEffort, "max");
+    const metaHigh = rt.setTitle({ title: "High Default", cwd: workDir, contextId: "ctx-effort-3", newSwarm: true, defaultEffort: "high" });
+    assert.equal(metaHigh.defaultEffort, "high");
+    const renamedHigh = rt.setTitle({ swarmId: metaHigh.swarmId, title: "High Default Renamed" });
+    assert.equal(renamedHigh.defaultEffort, "high");
+  } finally {
+    await rt.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});

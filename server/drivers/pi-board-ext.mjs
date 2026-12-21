@@ -78,7 +78,7 @@ export default function swarmBoardExtension(pi) {
         name: S,
         brief: S,
         fork: S,
-        harness: { type: "string", enum: ["codex", "claude", "pi", "omp"] },
+        harness: { type: "string", enum: ["codex", "claude", "pi", "omp", "dsh"] },
         model: S,
         role: S,
         channel: S,

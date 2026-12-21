@@ -72,6 +72,24 @@ function readJsonlMaybeGz(filePath) {
   return [];
 }
 
+function readJsonlTailMaybeGz(filePath, maxTailBytes = 512 * 1024) {
+  if (fs.existsSync(filePath)) {
+    const st = fs.statSync(filePath);
+    if (st.size <= maxTailBytes) return readJsonlText(fs.readFileSync(filePath, "utf8"));
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const buf = Buffer.allocUnsafe(maxTailBytes);
+      const read = fs.readSync(fd, buf, 0, maxTailBytes, st.size - maxTailBytes);
+      const raw = buf.toString("utf8", 0, read);
+      const firstNl = raw.indexOf("\n");
+      return readJsonlText(firstNl >= 0 ? raw.slice(firstNl + 1) : raw);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  return readJsonlMaybeGz(filePath);
+}
+
 function appendJsonl(filePath, value) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   // If previously archived to .gz, transparently hydrate back before appending.
@@ -586,7 +604,7 @@ export class BoardStore extends EventEmitter {
     const record = { ...body, ts: body.ts || nowIso() };
     appendJsonl(filePath, record);
     const cache = session.transcripts.get(workerName);
-    if (!cache) session.transcripts.set(workerName, readJsonlMaybeGz(filePath).slice(-TRANSCRIPT_CACHE_MAX));
+    if (!cache) session.transcripts.set(workerName, readJsonlTailMaybeGz(filePath).slice(-TRANSCRIPT_CACHE_MAX));
     else { cache.push(record); if (cache.length > TRANSCRIPT_CACHE_MAX) cache.splice(0, cache.length - TRANSCRIPT_CACHE_MAX); }
     this.emit("transcript", { swarmId: session.swarmId, workerName, entry: record });
     return record;
@@ -597,7 +615,7 @@ export class BoardStore extends EventEmitter {
     const cap = Math.max(1, Math.min(500, Number.isInteger(limit) ? limit : 120));
     const cache = session.transcripts.get(workerName);
     if (cache && (cap <= TRANSCRIPT_CACHE_MAX || cache.length < TRANSCRIPT_CACHE_MAX)) return cache.slice(-cap);
-    const loaded = readJsonlMaybeGz(filePath);
+    const loaded = readJsonlTailMaybeGz(filePath);
     session.transcripts.set(workerName, loaded.slice(-TRANSCRIPT_CACHE_MAX));
     return loaded.slice(-cap);
   }

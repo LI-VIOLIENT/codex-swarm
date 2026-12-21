@@ -23,7 +23,7 @@ const state = {
   autoRefresh: true, busyAction: false,
   pendingCap: false, editingCap: false, capDraft: null,
   composerKey: null, drafts: new Map(),
-  confirmKill: null, confirmDeleteSwarm: null, composerChannel: "main",
+  confirmKill: null, confirmDeleteSwarm: null, composerChannel: "main", openMenu: null,
   error: null, lastUpdated: "",
 };
 
@@ -31,11 +31,12 @@ const $ = (id) => document.getElementById(id);
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 const badge = (text, cls = "b-muted") => `<span class="badge ${cls}">${esc(text)}</span>`;
-const HARNESS_LABELS = { codex: "Codex", claude: "Claude", pi: "Pi", omp: "OMP" };
+const HARNESS_LABELS = { codex: "Codex", claude: "Claude", pi: "Pi", omp: "OMP", dsh: "DSH" };
 const harnessBadge = (h) => {
   const id = h && HARNESS_LABELS[h] ? h : "codex";
   return badge(HARNESS_LABELS[id], `b-${id}`);
 };
+const defaultEffortFor = (h) => (h === "omp" ? "max" : "medium");
 const workerLink = (name, tab = "stream") => `<button class="btn-link" type="button" data-inspect="${esc(name)}" data-inspect-tab="${esc(tab)}">@${esc(name)}</button>`;
 const retryLeft = (ms) => `${Math.max(0, Math.ceil((ms - Date.now()) / 1000))}s`;
 const fmtNum = (n) => (!Number.isFinite(n) ? "0" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
@@ -49,7 +50,19 @@ const ICONS = {
   refresh: `<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 2.5v2.8h-2.8"/></svg>`,
   stop: `<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="4" y="4" width="8" height="8" rx="1.5"/></svg>`,
   chev: `<svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>`,
+  caret: `<svg class="dd-caret" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg>`,
 };
+
+function renderDropdown({ id, value, label, options, align = "left", btnCls = "", ariaLabel = "", title = "", disabled = "" }) {
+  const isOpen = state.openMenu === id && !disabled;
+  const menu = isOpen
+    ? `<div class="dd-menu ${align === "right" ? "align-right" : ""}" role="listbox">${options.map((o) => {
+        const sel = String(o.value) === String(value);
+        return `<button class="dd-opt ${sel ? "selected" : ""}" type="button" role="option" aria-selected="${sel}" data-dd-pick="${esc(id)}" data-dd-val="${esc(o.value)}" title="${esc(o.label)}"><span class="dd-chk">${sel ? "✓" : ""}</span><span class="trunc">${esc(o.label)}</span></button>`;
+      }).join("")}</div>`
+    : "";
+  return `<div class="dd ${isOpen ? "open" : ""}" data-dd="${esc(id)}"><button class="dd-btn ${btnCls}" type="button" data-dd-toggle="${esc(id)}" aria-haspopup="listbox" aria-expanded="${isOpen}" aria-label="${esc(ariaLabel)}"${title ? ` title="${esc(title)}"` : ""}${disabled}><span class="trunc">${esc(label)}</span>${ICONS.caret}</button>${menu}</div>`;
+}
 
 function showToast(msg) {
   const el = $("toast");
@@ -299,8 +312,12 @@ async function loadWorkerDetail(force = false) {
   ins.error = null;
   if (!same) { ins.detail = null; ins.openFolds.clear(); render(); }
   try {
-    const detail = await callAppTool("app_read_worker", { swarmId: state.swarm.meta.swarmId, name: ins.worker });
-    if (seq === seqs.detail) Object.assign(ins, { detail, sig });
+    const wantGit = ins.tab === "git";
+    const detail = await callAppTool("app_read_worker", { swarmId: state.swarm.meta.swarmId, name: ins.worker, includeGit: wantGit });
+    if (seq === seqs.detail) {
+      if (!wantGit && same && ins.detail?.git && !detail.git) detail.git = ins.detail.git;
+      Object.assign(ins, { detail, sig });
+    }
   } catch (err) {
     if (seq === seqs.detail) ins.error = err.message;
   } finally {
@@ -496,7 +513,7 @@ function openAgent(name, tab = "stream") {
   state.activeTab = "agents";
   state.inspector = changed ? { ...blankInspector(), worker: name, tab } : { ...state.inspector, tab };
   render();
-  void loadWorkerDetail(changed || !state.inspector.detail);
+  void loadWorkerDetail(changed || tab === "git" || !state.inspector.detail);
 }
 
 function renderTopbar(data) {
@@ -519,25 +536,31 @@ function renderTopbar(data) {
   const capDis = state.pendingCap || !state.connected || !state.canCallServer ? " disabled" : "";
   const inputVal = state.editingCap && state.capDraft !== null ? state.capDraft : maxCap;
 
-  const swarmOpts = swarms.length
-    ? [
-        ...(!curId ? [`<option value="" selected>选择蜂群</option>`] : []),
-        ...swarms.map((s) => {
-          const live = s.liveCount ?? s.memberCount ?? 0, busy = s.workingCount ?? 0;
-          const label = `${s.title || s.swarmId} (${busy > 0 ? `${busy}运行/` : ""}${live}人)${s.doneAt ? " ✓" : ""}`;
-          return `<option value="${esc(s.swarmId)}"${s.swarmId === curId ? " selected" : ""}>${esc(label)}</option>`;
-        }),
-      ].join("")
-    : `<option value="">暂无蜂群</option>`;
+  const swarmItems = swarms.length
+    ? swarms.map((s) => {
+        const live = s.liveCount ?? s.memberCount ?? 0, busy = s.workingCount ?? 0;
+        return { value: s.swarmId, label: `${s.title || s.swarmId} (${busy > 0 ? `${busy}运行/` : ""}${live}人)${s.doneAt ? " ✓" : ""}` };
+      })
+    : [{ value: "", label: "暂无蜂群" }];
+  const curSwarmLabel = swarmItems.find((o) => o.value === curId)?.label || (swarms.length ? "选择蜂群" : "暂无蜂群");
+  const swarmDrop = renderDropdown({
+    id: "swarm", value: curId, label: curSwarmLabel, options: swarmItems,
+    align: "left", ariaLabel: "选择蜂群", title: curSwarmLabel, disabled: dis,
+  });
 
   const tiers = data?.quotaTiers || [];
   const selectedTier = data?.quotaTier?.id;
+  const tierItems = tiers.map((t) => {
+    const baseName = (t.shortLabel || t.id).split(" · ")[0];
+    const text = isCustomCap && t.id === selectedTier ? `${baseName} · 自定义${maxCap}路` : (t.shortLabel || t.id);
+    return { value: t.id, label: text };
+  });
+  const curTierLabel = tierItems.find((o) => o.value === selectedTier)?.label || selectedTier || "档位";
   const tierHtml = tiers.length
-    ? `<select id="tier-select" class="ctrl-select xs" aria-label="全局额度档位" title="切换档位会恢复该档位默认并发上限"${dis}>${tiers.map((t) => {
-        const baseName = (t.shortLabel || t.id).split(" · ")[0];
-        const text = isCustomCap && t.id === selectedTier ? `${baseName} · 自定义${maxCap}路` : (t.shortLabel || t.id);
-        return `<option value="${esc(t.id)}"${t.id === selectedTier ? " selected" : ""}>${esc(text)}</option>`;
-      }).join("")}</select>`
+    ? renderDropdown({
+        id: "tier", value: selectedTier, label: curTierLabel, options: tierItems,
+        align: "right", btnCls: "xs", ariaLabel: "全局额度档位", title: "切换档位会恢复该档位默认并发上限", disabled: dis,
+      })
     : "";
 
   const delBtn = curId && state.topView === "swarm"
@@ -550,7 +573,7 @@ function renderTopbar(data) {
       <button class="seg-btn ${state.topView === "fleet" ? "active" : ""}" type="button" data-top-view="fleet">全局舰队 (${esc(data?.fleet?.length ?? active)})</button>
       <button class="seg-btn ${state.topView === "swarm" ? "active" : ""}" type="button" data-top-view="swarm">当前蜂群</button>
     </div>
-    ${state.topView === "swarm" ? `<div class="swarm-picker"><select id="swarm-select" class="ctrl-select" aria-label="选择蜂群"${dis}>${swarmOpts}</select>${delBtn}</div>` : ""}
+    ${state.topView === "swarm" ? `<div class="swarm-picker">${swarmDrop}${delBtn}</div>` : ""}
     ${badge(binding, pinned ? "b-warn" : "b-muted")}
     ${pinned ? `<button id="btn-follow" class="btn btn-xs" type="button">回到当前对话</button>` : ""}
     <div class="grow"></div>
@@ -595,9 +618,9 @@ function renderFleetView(data) {
   const fleet = data?.fleet || [];
   const alerts = data?.recentAlerts || [];
   const cards = fleet.map((f) => {
-    const mdl = `${f.resolvedModel || f.model || "默认模型"} · ${f.effort || "medium"}`;
+    const mdl = `${f.resolvedModel || f.model || "默认模型"} · ${f.effort || defaultEffortFor(f.harness)}`;
     return `<button class="agent-card" type="button" data-jump-swarm="${esc(f.swarmId)}" data-jump-worker="${esc(f.name)}">
-      <div class="row between"><div class="row nowrap"><span class="dot d-${esc(f.state || "working")}"></span><strong class="trunc">@${esc(f.name)}</strong>${harnessBadge(f.harness)}${f.pure ? badge("纯净", "b-pure") : ""}</div>${stateBadge(f)}</div>
+      <div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(f.state || "working")}"></span><strong class="trunc" title="@${esc(f.name)}">@${esc(f.name)}</strong></div><span class="row nowrap rail-badges">${harnessBadge(f.harness)}${f.pure ? badge("纯净", "b-pure") : ""}${stateBadge(f)}</span></div>
       <div class="muted trunc">${esc(f.swarmTitle || f.swarmId)}${f.workspace?.branch ? ` · ${esc(f.workspace.branch)}` : ""}</div>
       <div class="row"><span class="mono muted trunc">${esc(mdl)}</span>${f.autoWorktree ? badge("auto-worktree", "b-info") : ""}</div>
       <div class="sub trunc">${esc(f.lastError?.message || f.lastActivity || "运行中…")}</div>
@@ -638,10 +661,10 @@ function renderOverview(swarm) {
 
   if (swarm.workers.length) {
     const cards = swarm.workers.map((m) => {
-      const mdl = `${m.resolvedModel || m.model || "默认模型"} · ${m.effort || "medium"}`;
+      const mdl = `${m.resolvedModel || m.model || "默认模型"} · ${m.effort || defaultEffortFor(m.harness)}`;
       const act = m.lastError?.message || m.lastActivity || (m.killed ? "已终止" : "待命中");
       const ws = m.workspace?.mode === "worktree" ? badge(m.autoWorktree ? "auto-worktree" : (m.workspace.branch || "worktree"), "b-info") : "";
-      return `<button class="agent-card" type="button" data-inspect="${esc(m.name)}"><div class="row between"><div class="row nowrap"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong class="trunc">@${esc(m.name)}</strong>${harnessBadge(m.harness)}${m.pure ? badge("纯净", "b-pure") : ""}</div>${stateBadge(m)}</div><div class="row"><span class="mono muted trunc">${esc(mdl)}</span>${ws}</div><div class="sub trunc">${esc(act)}</div></button>`;
+      return `<button class="agent-card" type="button" data-inspect="${esc(m.name)}"><div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(m.killed ? "killed" : m.state || "waiting")}"></span><strong class="trunc" title="@${esc(m.name)}">@${esc(m.name)}</strong></div><span class="row nowrap rail-badges">${harnessBadge(m.harness)}${m.pure ? badge("纯净", "b-pure") : ""}${stateBadge(m)}</span></div><div class="row"><span class="mono muted trunc">${esc(mdl)}</span>${ws}</div><div class="sub trunc">${esc(act)}</div></button>`;
     }).join("");
     parts.push(`<div class="section-label">成员 (${swarm.workers.length})</div><div class="grid">${cards}</div>`);
   } else parts.push(`<div class="card"><div class="muted">当前蜂群还没有派出 worker。</div></div>`);
@@ -668,10 +691,12 @@ function renderModelControls(m, live) {
   const mOpts = [`<option value=""${curModel === "" ? " selected" : ""}>${esc(m.resolvedModel ? `默认 (${m.resolvedModel})` : "默认模型")}</option>`];
   const presetModels = h === "claude"
     ? [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }, { id: "claude-opus-4-6", label: "Claude Opus 4.6" }, { id: "claude-haiku-4-5", label: "Claude Haiku 4.5" }]
-    : h === "codex" ? state.models : [];
+    : h === "dsh"
+      ? [{ id: "deepseek-flash", label: "DeepSeek Flash" }, { id: "deepseek-v4-flash", label: "DeepSeek V4 Flash" }, { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro" }]
+      : h === "codex" ? state.models : [];
   const seen = new Set(presetModels.map((mod) => (mOpts.push(`<option value="${esc(mod.id)}"${curModel === mod.id ? " selected" : ""}>${esc(mod.label)}</option>`), mod.id)));
   if (curModel && !seen.has(curModel)) mOpts.push(`<option value="${esc(curModel)}" selected>${esc(curModel)}</option>`);
-  const curEffort = m.effort || "medium";
+  const curEffort = m.effort || defaultEffortFor(h);
   const efforts = h === "codex" ? getEffortOptions(curModel, m.resolvedModel, curEffort) : DEFAULT_EFFORTS;
   const eOpts = efforts.map((lv) => `<option value="${esc(lv)}"${curEffort === lv ? " selected" : ""}>深度: ${esc(lv)}</option>`);
   return `<div class="row">
@@ -747,9 +772,9 @@ function renderAgentsView(swarm) {
   if (ins.worker !== m.name) ins.worker = m.name;
 
   const rail = swarm.workers.map((w) => {
-    const mdl = `${w.resolvedModel || w.model || "默认"} · ${w.effort || "medium"}`;
+    const mdl = `${w.resolvedModel || w.model || "默认"} · ${w.effort || defaultEffortFor(w.harness)}`;
     return `<button class="rail-item ${w.name === m.name ? "active" : ""} ${w.killed ? "is-killed" : ""}" type="button" data-inspect="${esc(w.name)}">
-      <div class="row between nowrap"><div class="row nowrap"><span class="dot d-${esc(w.killed ? "killed" : w.state || "waiting")}"></span><span class="rail-name trunc">@${esc(w.name)}</span></div>${harnessBadge(w.harness)}${w.pure ? badge("纯", "b-pure") : ""}${w.state === "working" ? badge("run", "b-info") : w.lastError ? badge("err", "b-err") : ""}</div>
+      <div class="row between nowrap"><div class="row nowrap grow"><span class="dot d-${esc(w.killed ? "killed" : w.state || "waiting")}"></span><span class="rail-name trunc" title="@${esc(w.name)}">@${esc(w.name)}</span></div><span class="row nowrap rail-badges">${harnessBadge(w.harness)}${w.pure ? badge("纯", "b-pure") : ""}${w.state === "working" ? badge("run", "b-info") : w.lastError ? badge("err", "b-err") : ""}</span></div>
       <div class="muted mono trunc">${esc(mdl)}</div>
       <div class="muted trunc">${esc(w.lastError?.message || w.lastActivity || w.state)}</div>
     </button>`;
@@ -777,7 +802,8 @@ function renderAgentsView(swarm) {
     const lastMsg = [...items].reverse().find((e) => (e?.item?.type || e?.type) === "agentMessage");
     const text = detail?.liveText || lastMsg?.item?.text || lastMsg?.text || "";
     body = ins.raw ? `<pre class="raw-box">${esc(text || "暂无输出。")}</pre>` : `<div class="msg-card"><div class="md-box">${renderMarkdown(text)}</div></div>`;
-  } else body = renderGitTab(detail?.git);
+  } else if (ins.tab === "git" && !detail?.git && ins.loading) body = emptyBox("", `正在加载 @${esc(m.name)} 的 Git 状态…`);
+  else body = renderGitTab(detail?.git);
 
   const subTabs = [["stream", `对话流 (${items.length})`], ["final", "最终产出"], ["git", "Git"]].map(([id, lbl]) =>
     `<button class="seg-btn ${ins.tab === id ? "active" : ""}" type="button" data-inspect-tab-btn="${id}">${esc(lbl)}</button>`
@@ -858,7 +884,7 @@ function render({ silent = false } = {}) {
   const topSlot = $("topbar-slot"), tabsSlot = $("tabs-slot"), mainSlot = $("main-slot");
   if (!topSlot || !tabsSlot || !mainSlot) return;
   const swarm = state.swarm;
-  const topFocused = (document.activeElement?.tagName === "SELECT" || state.editingCap) && topSlot.contains(document.activeElement);
+  const topFocused = Boolean(state.openMenu) || ((document.activeElement?.tagName === "SELECT" || state.editingCap) && topSlot.contains(document.activeElement));
   if (!(silent && topFocused)) updateSlot(topSlot, state.data ? renderTopbar(state.data) : "");
   updateSlot(tabsSlot, renderTabs(swarm));
 
@@ -895,11 +921,7 @@ function render({ silent = false } = {}) {
 const shell = $("app-shell");
 shell.addEventListener("change", (e) => {
   const el = e.target;
-  if (el.id === "swarm-select") {
-    if (el.value) requestPin(el.value);
-    else followContext();
-  } else if (el.id === "tier-select") changeQuotaTier(el.value);
-  else if (el.id === "cap-input") void changeConcurrencyCap(el.value);
+  if (el.id === "cap-input") void changeConcurrencyCap(el.value);
   else if (el.id === "composer-channel") state.composerChannel = el.value || "main";
   else if (el.dataset?.modelSwap) runWorkerAction("model", el.dataset.modelSwap, { model: el.value || null });
   else if (el.dataset?.effortSwap) runWorkerAction("model", el.dataset.effortSwap, { effort: el.value || null });
@@ -963,6 +985,18 @@ shell.addEventListener("click", (e) => {
   if (btn.id === "btn-live") { state.autoRefresh = !state.autoRefresh; render(); return schedulePoll(); }
   if (btn.id === "btn-toggle-raw") { state.inspector.raw = !state.inspector.raw; return render(); }
   if (btn.id === "composer-send") return postComposerMessage();
+  if (d.ddToggle) {
+    state.openMenu = state.openMenu === d.ddToggle ? null : d.ddToggle;
+    return render();
+  }
+  if (d.ddPick) {
+    const pick = d.ddPick, val = d.ddVal || "";
+    state.openMenu = null;
+    render();
+    if (pick === "swarm") return val ? requestPin(val) : followContext();
+    if (pick === "tier" && val) return void changeQuotaTier(val);
+    return;
+  }
   if (d.topView) { state.topView = d.topView; return render(); }
   if (d.jumpSwarm) return requestPin(d.jumpSwarm, { worker: d.jumpWorker || null });
   if (d.deleteSwarm) return deleteSwarmAction(d.deleteSwarm);
@@ -984,13 +1018,24 @@ shell.addEventListener("click", (e) => {
   } else if (d.jumpChannel) { state.activeTab = "board"; state.selectedChannel = state.composerChannel = d.jumpChannel; }
   else if (d.expandPost) { const s = Number(d.expandPost); state.expandedPosts.has(s) ? state.expandedPosts.delete(s) : state.expandedPosts.add(s); }
   else if (d.inspect) return openAgent(d.inspect, d.inspectTab || "stream");
-  else if (d.inspectTabBtn) { state.inspector.tab = d.inspectTabBtn; render(); if (!state.inspector.detail) void loadWorkerDetail(true); return; }
+  else if (d.inspectTabBtn) {
+    state.inspector.tab = d.inspectTabBtn;
+    render();
+    if (d.inspectTabBtn === "git" || !state.inspector.detail) void loadWorkerDetail(true);
+    return;
+  }
   else if (d.interrupt) return runWorkerAction("interrupt", d.interrupt);
   else if (d.kill) return runWorkerAction("kill", d.kill);
   else return;
   render();
 });
 
+document.addEventListener("click", (e) => {
+  if (state.openMenu && !e.target.closest?.(".dd")) { state.openMenu = null; render(); }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && state.openMenu) { state.openMenu = null; render(); }
+});
 $("composer-input")?.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); postComposerMessage(); } });
 document.addEventListener("visibilitychange", () => {
   clearTimeout(timers.poll);
