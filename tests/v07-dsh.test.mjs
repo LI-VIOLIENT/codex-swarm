@@ -59,6 +59,8 @@ test("1. dsh harness aliases, effort normalization, detection, and model listing
     assert.equal(detected.dsh.available, true);
     assert.equal(detected.dsh.bin, dshBin);
 
+    const prevDshHome = process.env.DSH_HOME;
+    process.env.DSH_HOME = path.join(dataDir, "empty-dsh-home");
     const rt = new SwarmRuntime(dataDir, { dshBin });
     try {
       const listed = await rt.listModels({ harness: "dsh" });
@@ -66,6 +68,8 @@ test("1. dsh harness aliases, effort normalization, detection, and model listing
       assert.equal(listed.defaultModel, "deepseek-flash");
       assert.ok(listed.models.some((m) => m.slug === "deepseek-v4-pro"));
     } finally {
+      if (prevDshHome === undefined) delete process.env.DSH_HOME;
+      else process.env.DSH_HOME = prevDshHome;
       await rt.close();
     }
   } finally {
@@ -219,5 +223,75 @@ test("4. dsh hard quota fails fast with 0 retries and interrupt stops active tur
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(binDir, { recursive: true, force: true });
     fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("5. dsh custom llm-pi-ai profile (bailian) lists profile default model and omits unsupported reasoningEffort", async () => {
+  const dataDir = mkTmp("cs-dsh-custom-");
+  const binDir = mkTmp("cs-dsh-bin5-");
+  const workDir = mkTmp("cs-dsh-wd5-");
+  const fakeDshHome = mkTmp("cs-dsh-home-");
+  const patchDir = path.join(fakeDshHome, "profiles", "headless");
+  fs.mkdirSync(patchDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(patchDir, "cordis.patch.yml"),
+    [
+      "- id: credentials",
+      "  disabled: false",
+      "- id: agent-default-model",
+      "  config:",
+      "    provider: bailian",
+      "    model: deepseek-v4.1-flash-1214",
+      "- id: llm-pi-ai",
+      "  config:",
+      "    providers:",
+      "      bailian:",
+      "        displayName: 阿里云百炼",
+      "        api: openai-completions",
+      "        models:",
+      "          - id: deepseek-v4.1-flash-1214",
+      "            name: deepseek-v4.1-flash-1214",
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const logFile = path.join(dataDir, "dsh-custom.log");
+  const prevDshHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = fakeDshHome;
+  process.env.MOCK_DSH_LOG = logFile;
+  const rt = new SwarmRuntime(dataDir, { dshBin: makeExecutableWrapper(binDir, "dsh-mock", MOCK_DSH) });
+  try {
+    const listed = await rt.listModels({ harness: "dsh" });
+    assert.equal(listed.defaultModel, "deepseek-v4.1-flash-1214");
+    assert.equal(listed.models[0].slug, "deepseek-v4.1-flash-1214");
+    assert.equal(listed.models[0].isDefault, true);
+    assert.deepEqual(listed.models[0].reasoningLevels, []);
+    assert.ok(!listed.models.some((m) => m.slug === "deepseek-v4-flash"), "custom provider should not advertise incompatible native slugs by default");
+
+    const listedAll = await rt.listModels({ harness: "dsh", all: true });
+    assert.ok(listedAll.models.some((m) => m.slug === "deepseek-official/deepseek-v4-flash"));
+
+    const meta = rt.setTitle({ title: "DSH Custom Provider", cwd: workDir, contextId: "ctx-dsh-custom" });
+    rt.addWorkers(meta.swarmId, "coordinator", {
+      name: "w-bailian",
+      harness: "dsh",
+      effort: "high",
+      brief: "Test custom provider [[POST:@coordinator [done] bailian ok]]",
+    });
+    await waitFor(() => rt.board.sessions.get(meta.swarmId).posts.some((p) => p.agent === "w-bailian" && p.text.includes("bailian ok")));
+    await waitFor(() => rt.board.sessions.get(meta.swarmId).members["w-bailian"].state === "waiting");
+
+    const logs = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(logs.length, 1);
+    const adm = logs[0].patchEntries.find((e) => e.id === "agent-default-model");
+    assert.equal(adm?.config?.reasoningEffort, undefined, "must omit reasoningEffort for custom provider without reasoningEfforts");
+  } finally {
+    delete process.env.MOCK_DSH_LOG;
+    if (prevDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDshHome;
+    await rt.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+    fs.rmSync(fakeDshHome, { recursive: true, force: true });
   }
 });

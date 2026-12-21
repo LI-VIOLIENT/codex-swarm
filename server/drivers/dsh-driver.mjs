@@ -18,16 +18,70 @@ const DSH_MODELS = Object.freeze([
   { slug: "deepseek-v4-pro", name: "DeepSeek V4 Pro", isDefault: false, reasoningLevels: ["low", "medium", "high", "xhigh", "max"] },
 ]);
 
-function readHeadlessProfileDefault() {
+const NATIVE_PROVIDERS = new Set([API_KEY_PROVIDER, ACCOUNT_PROVIDER]);
+
+function readHeadlessProfileInfo() {
+  const result = { default: null, customModels: [] };
   try {
     const dshHome = process.env.DSH_HOME || path.join(os.homedir(), ".dsh");
     const p = path.join(dshHome, "profiles", "headless", "cordis.patch.yml");
-    if (!fs.existsSync(p)) return null;
+    if (!fs.existsSync(p)) return result;
     const raw = fs.readFileSync(p, "utf8");
     const m = raw.match(/id:\s*["']?agent-default-model["']?[\s\S]*?provider:\s*["']?([^\s"']+)["']?[\s\S]*?model:\s*["']?([^\s"']+)["']?/);
-    if (m) return { provider: m[1], model: m[2] };
+    if (m) result.default = { provider: m[1], model: m[2] };
+
+    // Extract custom models declared under llm-pi-ai providers in cordis.patch.yml
+    const piIdx = raw.search(/id:\s*["']?llm-pi-ai["']?/);
+    if (piIdx >= 0) {
+      const piBlock = raw.slice(piIdx);
+      const nextTop = piBlock.slice(1).search(/\n-\s+id:/);
+      const section = nextTop >= 0 ? piBlock.slice(0, nextTop + 1) : piBlock;
+      const lines = section.split(/\r?\n/);
+      let curProvider = null;
+      let inProviders = false;
+      let inModels = false;
+      let curModel = null;
+      const flushModel = () => {
+        if (curModel && curProvider) result.customModels.push({ provider: curProvider, ...curModel });
+        curModel = null;
+      };
+      for (const line of lines) {
+        if (/^\s*providers:\s*$/.test(line)) { inProviders = true; continue; }
+        if (!inProviders) continue;
+        const provMatch = line.match(/^ {6}([A-Za-z0-9_-]+):\s*$/);
+        if (provMatch) { flushModel(); curProvider = provMatch[1]; inModels = false; continue; }
+        if (/^ {8}models:\s*$/.test(line)) { inModels = true; continue; }
+        if (inModels) {
+          const idMatch = line.match(/^ {10}-\s+id:\s*["']?([^\s"']+)["']?/);
+          if (idMatch) {
+            flushModel();
+            curModel = { id: idMatch[1], name: idMatch[1], reasoningEfforts: [] };
+            continue;
+          }
+          const nameMatch = line.match(/^ {12}name:\s*["']?(.+?)["']?\s*$/);
+          if (nameMatch && curModel) { curModel.name = nameMatch[1]; continue; }
+          const reInline = line.match(/^ {12}reasoningEfforts:\s*\[([^\]]*)\]/);
+          if (reInline && curModel) {
+            curModel.reasoningEfforts = reInline[1].split(",").map((s) => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+            continue;
+          }
+          if (/^ {8}[A-Za-z0-9_-]+:/.test(line)) { flushModel(); inModels = false; }
+        }
+      }
+      flushModel();
+    }
   } catch {}
-  return null;
+  return result;
+}
+
+function readHeadlessProfileDefault() {
+  return readHeadlessProfileInfo().default;
+}
+
+function supportsReasoningEffort(provider, model, profileInfo) {
+  if (NATIVE_PROVIDERS.has(provider)) return true;
+  const custom = profileInfo?.customModels?.find((m) => m.provider === provider && m.id === model);
+  return Boolean(custom && Array.isArray(custom.reasoningEfforts) && custom.reasoningEfforts.length > 0);
 }
 
 function resolveDefaultProvider() {
@@ -87,8 +141,14 @@ function writeDshPatchOverlay({
   const patchPath = path.join(dir, `${workerName}.dsh-patch.yml`);
 
   const entries = [];
-  const normEffort = normalizeEffortForHarness("dsh", effort);
+  const profileInfo = readHeadlessProfileInfo();
   const pm = splitProviderModel(model);
+  const rawEffort = typeof effort === "string" ? effort.trim().toLowerCase() : "";
+  const explicitEffort = rawEffort && rawEffort !== "default" && rawEffort !== "off"
+    ? normalizeEffortForHarness("dsh", rawEffort)
+    : null;
+  const canUseEffort = Boolean(explicitEffort && supportsReasoningEffort(pm.provider, pm.model, profileInfo));
+
   if (pm.provider === ACCOUNT_PROVIDER) {
     // dsh-headless disables local account/credentials plugins by default; re-enable them when using DeepSeek Account login.
     entries.push(
@@ -100,9 +160,12 @@ function writeDshPatchOverlay({
     // Custom providers (e.g. bailian via llm-pi-ai) may store their API key in ~/.dsh/.credentials.yaml.
     entries.push({ id: "credentials", disabled: false });
   }
-  if (model || normEffort || pm.provider !== API_KEY_PROVIDER) {
+  const matchesProfileDefault = profileInfo.default
+    && profileInfo.default.provider === pm.provider
+    && profileInfo.default.model === pm.model;
+  if (model || canUseEffort || (pm.provider !== API_KEY_PROVIDER && !matchesProfileDefault)) {
     const cfg = { provider: pm.provider, model: pm.model };
-    if (normEffort) cfg.reasoningEffort = normEffort;
+    if (canUseEffort) cfg.reasoningEffort = explicitEffort;
     entries.push({ id: "agent-default-model", config: cfg });
   }
 
@@ -189,10 +252,66 @@ export class DshDriver {
   }
 
   listModels({ all = false } = {}) {
-    const models = all ? [...DSH_MODELS] : [...DSH_MODELS];
+    const info = readHeadlessProfileInfo();
+    const profDef = info.default;
+    const defaultProvider = profDef?.provider || resolveDefaultProvider();
+    const defaultModel = profDef?.model || DEFAULT_MODEL;
+    const seen = new Set();
+    const models = [];
+    const pushModel = (m) => {
+      if (!m?.slug || seen.has(m.slug)) return;
+      seen.add(m.slug);
+      models.push(m);
+    };
+
+    if (profDef && !NATIVE_PROVIDERS.has(profDef.provider)) {
+      const defCustom = info.customModels.find((c) => c.provider === profDef.provider && c.id === profDef.model);
+      pushModel({
+        slug: profDef.model,
+        name: defCustom?.name || profDef.model,
+        isDefault: true,
+        reasoningLevels: defCustom?.reasoningEfforts || [],
+      });
+      for (const c of info.customModels) {
+        const slug = c.provider === profDef.provider ? c.id : `${c.provider}/${c.id}`;
+        pushModel({
+          slug,
+          name: c.name || c.id,
+          isDefault: false,
+          reasoningLevels: c.reasoningEfforts || [],
+        });
+      }
+      if (all) {
+        for (const m of DSH_MODELS) {
+          pushModel({ ...m, slug: `${API_KEY_PROVIDER}/${m.slug}`, isDefault: false });
+        }
+      }
+    } else {
+      if (profDef && !DSH_MODELS.some((m) => m.slug === profDef.model)) {
+        pushModel({
+          slug: profDef.model,
+          name: profDef.model,
+          isDefault: true,
+          reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
+        });
+      }
+      for (const m of DSH_MODELS) {
+        pushModel({ ...m, isDefault: m.slug === defaultModel });
+      }
+      for (const c of info.customModels) {
+        pushModel({
+          slug: `${c.provider}/${c.id}`,
+          name: c.name || c.id,
+          isDefault: false,
+          reasoningLevels: c.reasoningEfforts || [],
+        });
+      }
+    }
+
     return {
       harness: "dsh",
-      defaultModel: DEFAULT_MODEL,
+      provider: defaultProvider,
+      defaultModel,
       models,
     };
   }
