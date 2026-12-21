@@ -23,7 +23,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(__dirname, "..");
 
 const SERVER_NAME = "codex-swarm";
-const SERVER_VERSION = "0.6.0";
+const SERVER_VERSION = "0.7.0";
 export const APP_URI = "ui://codex-swarm/dashboard.html";
 export const APP_MIME_TYPE = "text/html;profile=mcp-app";
 const PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"]);
@@ -39,11 +39,11 @@ const toolDef = (name, description, properties, required, extra) => ({
 export const TOOLS = [
   toolDef(
     "codex_swarm",
-    "Manage a Codex swarm session: title (create/rename with cwd, contextId, defaultModel, defaultEffort='medium', defaultPure, tier), status (roster/slots or listAll), models (list models/rate limits), set_tier (resets custom cap), set_concurrency (1..64 or reset=true), or delete (remove swarm + worktrees/threads).",
+    "Manage a multi-harness swarm session (codex, claude, pi, omp): title (create/rename with cwd, contextId, defaultHarness, defaultModel, defaultEffort='medium', defaultPure, tier), status (roster/slots or listAll), models (list models/harnesses, pass harness='codex'|'claude'|'pi'|'omp'), set_tier (resets custom cap), set_concurrency (1..64 or reset=true), or delete (remove swarm + worktrees/threads).",
     {
       action: { type: "string", enum: ["title", "status", "models", "set_tier", "set_concurrency", "delete"] },
       swarmId: S, contextId: S, title: S, cwd: S, newSwarm: B,
-      defaultModel: S, defaultEffort: S, defaultPure: B,
+      defaultHarness: S, harness: S, defaultModel: S, defaultEffort: S, defaultPure: B,
       tier: S, maxConcurrent: I(1, MAX_CONCURRENT_LIMIT), reset: B,
       listAll: B, all: B,
     },
@@ -51,10 +51,10 @@ export const TOOLS = [
   ),
   toolDef(
     "codex_worker_add",
-    `Add Codex worker(s) to a swarm (single, n copies 1..${MAX_CONCURRENT_LIMIT}, tasks as JSON array or newline list, or fork from waiting/stopped worker). Default effort='medium'. Concurrent Git writers auto-isolate into managed worktrees; non-Git writers serialize automatically (override with allowSharedCheckout=true). Set pure=true for clean zero-memory Codex (--ephemeral --ignore-user-config --ignore-rules --disable hooks/memories/plugins).`,
+    `Add worker(s) to a swarm using harness='codex'|'claude'|'pi'|'omp' (default swarm defaultHarness or 'codex'; supports single, n copies 1..${MAX_CONCURRENT_LIMIT}, tasks array/newline list, or same-harness fork). Default effort='medium'. Concurrent Git writers auto-isolate into managed worktrees across all harnesses; non-Git writers serialize automatically (override with allowSharedCheckout=true). Set pure=true for clean zero-memory one-shot mode.`,
     {
       swarmId: S, contextId: S, name: S, brief: S, role: S, cwd: S,
-      n: I(1, MAX_CONCURRENT_LIMIT), tasks: S, fork: S, channels: S,
+      harness: S, n: I(1, MAX_CONCURRENT_LIMIT), tasks: S, fork: S, channels: S,
       workspace: S, sandbox: S, model: S, effort: S,
       pure: B, allowSharedCheckout: B,
     },
@@ -235,13 +235,14 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
   }
   const slots = runtime.slots.stats();
   return {
-    schemaVersion: 6,
+    schemaVersion: 7,
     generatedAt: new Date().toISOString(),
     slots,
     maxConcurrent,
     maxConcurrentConfig,
     quotaTier,
     quotaTiers: listQuotaTiers(),
+    harnesses: runtime.getHarnesses(),
     fleet,
     recentAlerts: alerts,
     activeSwarmId,
@@ -283,11 +284,12 @@ function formatCursorRow(m) {
   const parked = m.parked_on ? `${m.parked_on.mode}@#${m.parked_on.since}` : "-";
   const lastPost = m.last_post_seq ? `#${m.last_post_seq} (${(m.last_post_time || "").slice(11, 19)})` : "—";
   const ws = m.workspace?.mode === "worktree" ? ` ${m.autoWorktree ? "auto-wt" : "wt"}:${m.workspace.branch || "detached"}` : "";
+  const harnessTag = m.role === "coordinator" ? "" : ` harness=${m.harness || "codex"}`;
   const pureTag = m.pure ? " pure" : "";
   const mdl = `${m.resolvedModel || m.model || "default"}${m.effort ? `/${m.effort}` : ""}`;
   const err = m.lastError ? ` !${m.lastError.code}` : "";
   const act = m.lastActivity ? ` | ${m.lastActivity.replace(/\n/g, " ").slice(0, 90)}` : "";
-  return `- @${m.name} [${state}] model=${mdl}${pureTag} ch=[${m.channels.join(",")}]${ws} parked=${parked} read=#${m.read_seq || 0} post=${lastPost}${err}${act}`;
+  return `- @${m.name} [${state}]${harnessTag} model=${mdl}${pureTag} ch=[${m.channels.join(",")}]${ws} parked=${parked} read=#${m.read_seq || 0} post=${lastPost}${err}${act}`;
 }
 
 const formatPosts = (posts) =>
@@ -306,7 +308,7 @@ async function handleSwarmTool(runtime, args) {
   switch (args.action) {
     case "title": {
       const meta = runtime.setTitle({ ...args, quotaTier: args.quotaTier ?? args.tier });
-      return `Swarm "${meta.title}" (${meta.swarmId})\ncwd: ${meta.cwd}${meta.defaultPure ? "\ndefaultPure: true (zero-memory)" : ""}${meta.contextId ? `\ncontextId: ${meta.contextId}` : ""}`;
+      return `Swarm "${meta.title}" (${meta.swarmId})\ncwd: ${meta.cwd}\ndefaultHarness: ${meta.defaultHarness || "codex"}${meta.defaultPure ? "\ndefaultPure: true (zero-memory)" : ""}${meta.contextId ? `\ncontextId: ${meta.contextId}` : ""}`;
     }
     case "status": {
       const st = runtime.getStatus(args.swarmId, { contextId: args.contextId, listAll: Boolean(args.listAll) });
@@ -322,18 +324,25 @@ async function handleSwarmTool(runtime, args) {
       return [slotLine, hdr, chLine, ...(wtLine ? [wtLine] : []), ...st.members.map(formatCursorRow)].join("\n");
     }
     case "models": {
-      const res = await runtime.listModels({ all: Boolean(args.all) });
-      const lines = [`Default model (config.toml): ${res.defaultModel || "(codex default)"}`];
+      const res = await runtime.listModels({ all: Boolean(args.all), harness: args.harness || null });
+      const hSummary = res.harnesses
+        ? Object.values(res.harnesses).map((h) => `${h.id}:${h.available ? "ready" : "missing"}`).join(", ")
+        : "";
+      const lines = [
+        ...(hSummary ? [`Harnesses: ${hSummary}`] : []),
+        `Default model (${res.harness || "codex"}): ${res.defaultModel || "(default)"}`,
+      ];
+      if (res.error) lines.push(`Note: ${res.error}`);
       if (res.rateLimits) lines.push(`Rate limits: ${JSON.stringify(res.rateLimits)}`);
       else if (res.quotaNote) lines.push(`Quota note: ${res.quotaNote}`);
-      for (const m of res.models) {
+      for (const m of res.models || []) {
         lines.push(`- ${m.slug}${m.isDefault ? " (default)" : ""}${m.isGroup ? " [group]" : ""}${m.reasoningLevels?.length ? ` effort=[${m.reasoningLevels.join(",")}]` : ""}`);
       }
       return lines.join("\n");
     }
     case "add": {
       const res = runtime.addWorkers(args.swarmId, "coordinator", args);
-      const rows = res.members.map((m, i) => `- @${m.name} (#${res.briefSeqs[i]} in #${res.channel}) sandbox=${m.sandbox}${m.pure ? " pure" : ""}${m.workspace?.mode === "worktree" ? ` ${m.autoWorktree ? "auto-wt" : "wt"}=${m.workspace.branch}` : ""}${m.forkParent ? ` fork=${m.forkParent}` : ""}`);
+      const rows = res.members.map((m, i) => `- @${m.name} (#${res.briefSeqs[i]} in #${res.channel}) harness=${m.harness || "codex"} sandbox=${m.sandbox}${m.pure ? " pure" : ""}${m.workspace?.mode === "worktree" ? ` ${m.autoWorktree ? "auto-wt" : "wt"}=${m.workspace.branch}` : ""}${m.forkParent ? ` fork=${m.forkParent}` : ""}`);
       return [`Added ${res.members.length} worker(s) to swarm ${res.swarmId}:`, ...rows].join("\n");
     }
     case "model": {

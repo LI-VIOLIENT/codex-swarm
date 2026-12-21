@@ -27,7 +27,7 @@ export const PURE_CODEX_FLAGS = Object.freeze([
 ]);
 
 const HARD_QUOTA_CODES = new Set(["usageLimitExceeded", "insufficientQuota"]);
-const HARD_QUOTA_RE = /you['’]ve hit your usage limit|usage cap reached|insufficient_quota|try again at\s+\S|purchase more credits|out of credits/i;
+const HARD_QUOTA_RE = /you['’]ve hit your usage limit|usage cap reached|insufficient_quota|try again at\s+\S|purchase more credits|out of credits|credit balance is too low|billing.*(?:limit|disabled|required)/i;
 const RATE_LIMIT_CODES = new Set(["rateLimitExceeded"]);
 const TRANSIENT_CODES = new Set(["serverOverloaded", "flexUnavailable", "internalServerError", "policyCapacityUnavailable"]);
 const HTTP_KEYS = new Set(["httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected", "responseTooManyFailedAttempts"]);
@@ -169,7 +169,7 @@ export function classifyTurnError(turnError) {
     if (status == null || status === 408 || status >= 500) return { retryable: true, kind: "transient", code, message };
     return { retryable: false, kind: "permanent", code, message };
   }
-  if (/invalid (?:cli|argument|parameter|request)|unknown (?:flag|option)|permission denied|unauthorized/i.test(hay)) {
+  if (/invalid (?:cli|argument|parameter|request)|unknown (?:flag|option)|permission denied|unauthorized|authentication_error|invalid_api_key|not logged in|please log in/i.test(hay)) {
     return { retryable: false, kind: "permanent", code: "invalid_request", message };
   }
   if (/rate[\s_-]*limit|too\s*many\s*requests|\b429\b/i.test(hay)) {
@@ -178,7 +178,7 @@ export function classifyTurnError(turnError) {
   if (ROUTING_FAILURE_RE.test(hay)) {
     return { retryable: true, kind: "routing_unavailable", code: "routing_unavailable", message };
   }
-  if (/overloaded|temporar(?:y|ily)|timeout|timed?\s*out|econnreset|etimedout|eai_again|socket\s*hang\s*up|stream\s*disconnected|couldn['’]t compact|remote compact.*\beof\b|\bunexpected eof\b|\b50[0234]\b/i.test(hay)) {
+  if (/overloaded|temporar(?:y|ily)|timeout|timed?\s*out|econnreset|etimedout|eai_again|socket\s*hang\s*up|stream\s*disconnected|couldn['’]t compact|remote compact.*\beof\b|\bunexpected eof\b|\b50[0234]\b|\b529\b/i.test(hay)) {
     return { retryable: true, kind: "transient", code: "upstream_transient", message };
   }
   return { retryable: false, kind: "permanent", code: "other", message };
@@ -188,6 +188,27 @@ export function toSandboxPolicy(sandboxMode, cwd = null) {
   if (sandboxMode === "danger-full-access") return { type: "dangerFullAccess" };
   if (sandboxMode === "workspace-write") return { type: "workspaceWrite", writableRoots: cwd ? [path.resolve(cwd)] : [], networkAccess: false };
   return { type: "readOnly", networkAccess: false };
+}
+
+export function resolveCodexEffort(effort, model, { codexHome } = {}) {
+  const desired = typeof effort === "string" ? effort.trim().toLowerCase() : "";
+  if (!desired) return effort;
+  const { defaultModel, models } = listLocalModels({ codexHome });
+  const target = model || defaultModel;
+  const rec = target ? models.find((m) => m.slug === target || m.slug.toLowerCase() === String(target).toLowerCase()) : null;
+  const supported = Array.isArray(rec?.reasoningLevels) ? rec.reasoningLevels : [];
+  if (!supported.length || supported.includes(desired)) return desired;
+  const fallbacks = {
+    medium: ["high", "low", "max"],
+    xhigh: ["max", "high", "ultra"],
+    ultra: ["max", "high", "persistent"],
+    low: ["medium", "high"],
+    high: ["max", "medium", "low"],
+  }[desired] || [];
+  for (const cand of fallbacks) {
+    if (supported.includes(cand)) return cand;
+  }
+  return supported[0];
 }
 
 export function buildPureExecArgs({ cwd, sandbox = "read-only", model = null, effort = null, lastMessageFile, skipGitRepoCheck = false, addDirs = [] }) {
@@ -493,7 +514,8 @@ export class AppServerClient extends EventEmitter {
     return res;
   }
   async startTurn({ threadId, text, input = null, model = null, effort = null, sandboxPolicy = null, approvalPolicy = null }) {
-    const res = await this.request("turn/start", omitEmpty({ threadId, input: input || [{ type: "text", text }], model, effort, sandboxPolicy, approvalPolicy }));
+    const resolvedEffort = effort ? resolveCodexEffort(effort, model, { codexHome: this.codexHome }) : effort;
+    const res = await this.request("turn/start", omitEmpty({ threadId, input: input || [{ type: "text", text }], model, effort: resolvedEffort, sandboxPolicy, approvalPolicy }));
     return { turnId: res.turn?.id, turn: res.turn };
   }
   steerTurn({ threadId, expectedTurnId, text, input = null }) {
@@ -524,7 +546,10 @@ export class AppServerClient extends EventEmitter {
     let rateLimits = null;
     let quotaNote = null;
     try { rateLimits = (await this.request("account/rateLimits/read", {}, 3_000))?.rateLimits ?? null; }
-    catch (err) { quotaNote = `rateLimits unavailable (${err.message})`; }
+    catch (err) {
+      const firstLine = String(err.message || "unavailable").split(/\r?\n/)[0].slice(0, 120);
+      quotaNote = `rateLimits unavailable (${firstLine})`;
+    }
     return { defaultModel: local.defaultModel, models: [...bySlug.values()], rateLimits, quotaNote };
   }
 

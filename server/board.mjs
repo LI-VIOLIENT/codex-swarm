@@ -90,6 +90,7 @@ function buildMember(spec, channels, ts) {
   const isCoord = spec.role === "coordinator", readSeq = Number.isInteger(spec.read_seq) ? spec.read_seq : 0;
   return {
     name: spec.name, role: spec.role || "worker", label: spec.label ?? null, group: spec.group ?? null,
+    harness: spec.harness || "codex",
     addedBy: spec.addedBy ?? (isCoord ? null : "coordinator"), forkParent: spec.forkParent ?? null,
     threadId: spec.threadId ?? null, threadPendingDelete: Boolean(spec.threadPendingDelete),
     state: spec.state || "waiting", killed: Boolean(spec.killed), model: spec.model ?? null,
@@ -110,9 +111,14 @@ function buildMember(spec, channels, ts) {
   };
 }
 
+function stripChannelHash(ch) {
+  return typeof ch === "string" ? ch.trim().replace(/^#+/, "") : ch;
+}
+
 function normalizeChannels(session, rawChannels, { checkArchived = true } = {}) {
   const out = ["main"];
-  for (const ch of Array.isArray(rawChannels) ? rawChannels : []) {
+  for (const rawCh of Array.isArray(rawChannels) ? rawChannels : []) {
+    const ch = stripChannelHash(rawCh);
     if (ch === "main") continue;
     validateChannel(ch);
     const rec = session.channels[ch];
@@ -271,6 +277,7 @@ export class BoardStore extends EventEmitter {
       const workers = Object.values(s.members).filter((m) => m.role !== "coordinator"), live = workers.filter((m) => !m.killed);
       return {
         swarmId: s.swarmId, title: s.meta.title, cwd: s.meta.cwd, contextId: s.meta.contextId ?? null,
+        defaultHarness: s.meta.defaultHarness || "codex",
         defaultPure: Boolean(s.meta.defaultPure),
         createdAt: s.meta.createdAt, updatedAt: s.meta.updatedAt, doneAt: s.meta.doneAt,
         head: s.head, memberCount: workers.length, liveCount: live.length,
@@ -356,9 +363,9 @@ export class BoardStore extends EventEmitter {
       const dir = path.join(this.swarmsDir, id);
       fs.mkdirSync(dir, { recursive: true });
       const meta = {
-        schemaVersion: 6, swarmId: id, title: "Untitled swarm", cwd: process.cwd(),
+        schemaVersion: 7, swarmId: id, title: "Untitled swarm", cwd: process.cwd(),
         contextId: typeof contextId === "string" && contextId.trim() ? contextId : null,
-        defaultModel: null, defaultEffort: "medium", defaultPure: false, quotaTier: null,
+        defaultHarness: "codex", defaultModel: null, defaultEffort: "medium", defaultPure: false, quotaTier: null,
         createdAt: ts, updatedAt: ts, doneAt: null, planPath: null,
       };
       const channels = { main: mainChannel(ts) }, members = { coordinator: defaultCoordinator(ts) };
@@ -370,7 +377,7 @@ export class BoardStore extends EventEmitter {
     if (typeof title === "string" && title.trim()) session.meta.title = title.trim();
     if (typeof cwd === "string" && cwd.trim()) session.meta.cwd = path.resolve(cwd);
     if (typeof contextId === "string" && contextId.trim()) session.meta.contextId = contextId;
-    for (const k of ["quotaTier", "defaultModel", "defaultEffort", "defaultPure", "planPath"]) {
+    for (const k of ["quotaTier", "defaultHarness", "defaultModel", "defaultEffort", "defaultPure", "planPath"]) {
       if (opts[k] !== undefined) session.meta[k] = opts[k];
     }
     session.meta.updatedAt = ts;
@@ -468,7 +475,7 @@ export class BoardStore extends EventEmitter {
   appendPost(swarmId, { agent = "coordinator", channel = "main", text, kind = "post", autoPosted = false }) {
     const session = this.resolveSwarm(swarmId);
     if (typeof text !== "string" || !text.trim()) throw new Error("Post text cannot be empty.");
-    const chName = channel || "main";
+    const chName = stripChannelHash(channel) || "main";
     if (this.#requireChannel(session, chName).archived) throw new Error(`Channel "#${chName}" is archived; no more posts allowed.`);
     const mentions = parseMentions(text), seq = ++session.head, ts = nowIso();
     const post = { seq, ts, agent, channel: chName, text, kind, autoPosted: Boolean(autoPosted), mentions };
@@ -514,13 +521,14 @@ export class BoardStore extends EventEmitter {
 
   readPosts(swarmId, { viewer = "coordinator", since, seqs, limit = 20, channel } = {}) {
     const session = this.resolveSwarm(swarmId);
-    if (channel && channel !== "*") this.#requireChannel(session, channel);
+    const chFilter = channel && channel !== "*" ? stripChannelHash(channel) : channel;
+    if (chFilter && chFilter !== "*") this.#requireChannel(session, chFilter);
     const cap = Math.max(1, Math.min(200, Number.isInteger(limit) ? limit : 20));
-    const inScope = (p) => (channel === "*" ? true : channel ? p.channel === channel : this.isPostVisibleTo(session, viewer, p));
+    const inScope = (p) => (chFilter === "*" ? true : chFilter ? p.channel === chFilter : this.isPostVisibleTo(session, viewer, p));
     let messages, hasMore = false;
     if (Array.isArray(seqs) && seqs.length > 0) {
       const wanted = new Set(seqs.map(Number).filter((n) => Number.isInteger(n) && n > 0));
-      messages = session.posts.filter((p) => wanted.has(p.seq) && (!channel || channel === "*" || p.channel === channel));
+      messages = session.posts.filter((p) => wanted.has(p.seq) && (!chFilter || chFilter === "*" || p.channel === chFilter));
     } else {
       const hasSince = since !== undefined && since !== null, after = hasSince ? Number(since) : -1;
       if (hasSince && (!Number.isInteger(after) || after < 0)) throw new Error("since must be a non-negative integer.");
@@ -528,7 +536,7 @@ export class BoardStore extends EventEmitter {
       hasMore = filtered.length > cap;
       messages = hasSince ? filtered.slice(0, cap) : filtered.slice(-cap);
     }
-    const isUnfiltered = !(Array.isArray(seqs) && seqs.length) && (!channel || channel === "*");
+    const isUnfiltered = !(Array.isArray(seqs) && seqs.length) && (!chFilter || chFilter === "*");
     const reader = session.members[viewer];
     if (isUnfiltered && reader && messages.length && messages[messages.length - 1].seq > (reader.read_seq || 0)) {
       reader.read_seq = messages[messages.length - 1].seq;
