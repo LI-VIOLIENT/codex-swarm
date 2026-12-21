@@ -293,6 +293,30 @@
       padding: 7px 10px; border-radius: 8px; background: var(--bg-0); border: 1px solid var(--bd-1);
     }
 
+    /* Custom Rules View */
+    .rules-pane { display: flex; flex-direction: column; gap: 12px; }
+    .rules-head { display: flex; flex-direction: column; gap: 7px; }
+    .rules-path {
+      font-family: var(--mono); font-size: 11.5px; color: var(--fg-1); background: var(--bg-0);
+      border: 1px solid var(--bd-1); border-radius: 6px; padding: 2px 7px;
+      display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .rules-bytes { font-family: var(--mono); font-size: 11.5px; font-variant-numeric: tabular-nums; color: var(--fg-1); white-space: nowrap; }
+    .rules-bytes.warn { color: var(--fg-warn); font-weight: 600; }
+    .rules-bytes.err { color: var(--fg-err); font-weight: 700; }
+    .rules-editor-wrap { display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 0; }
+    .rules-templates { display: flex; flex-wrap: wrap; gap: 6px; }
+    .rules-editor {
+      width: 100%; min-height: min(360px, 42vh); flex: 1; resize: vertical;
+      background: var(--bg-0); color: var(--fg-0); border: 1px solid var(--bd-0); border-radius: 9px;
+      padding: 11px 12px; font-family: var(--mono); font-size: 12px; line-height: 1.6;
+      outline: none; tab-size: 2; min-width: 0;
+    }
+    .rules-editor:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--bg-active); }
+    .rules-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+    .rules-note { font-size: 11.5px; color: var(--fg-2); line-height: 1.55; }
+    .rules-note code, .rules-head code { font-family: var(--mono); font-size: 11px; background: var(--bg-2); padding: 1px 5px; border-radius: 4px; }
+
     /* Board & Markdown & Git */
     .pill-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; }
     .pill {

@@ -79,7 +79,7 @@ async function handleRequest(msg) {
       result: {
         protocolVersion: version,
         capabilities: { tools: {} },
-        serverInfo: { name: "swarm", version: "0.7.0" },
+        serverInfo: { name: "swarm", version: "0.7.1" },
       },
     });
     return;

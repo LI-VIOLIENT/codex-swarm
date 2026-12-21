@@ -1,6 +1,6 @@
 # Codex Swarm v0.7 · Multi-Harness Zero-DAG Swarm (Codex · Claude · Pi · OMP · DSH)
 
-For multi-agent delegation, independent verification, or parallel work across **Codex (`codex`)**, **Claude Code (`claude`)**, **Pi (`pi`)**, **Oh My Pi (`omp`)**, and **DeepSeek Harness (`dsh`)**, use the `codex-swarm` MCP tools (`codex_swarm`, `codex_worker_add`, `codex_worker_control`, `codex_swarm_ops`, `codex_post_message`, `codex_read_board`, `codex_swarm_wait`, `codex_telemetry`, `codex_swarm_dashboard`) and load the `codex-swarm` skill for multi-worker runs.
+For multi-agent delegation, independent verification, or parallel work across **Codex (`codex`)**, **Claude Code (`claude`)**, **Pi (`pi`)**, **Oh My Pi (`omp`)**, and **DeepSeek Harness (`dsh`)**, use the `codex-swarm` MCP tools (`codex_swarm`, `codex_worker_add`, `codex_worker_control`, `codex_swarm_ops`, `codex_post_message`, `codex_read_board`, `codex_swarm_wait`, `codex_telemetry`, `codex_rules`, `codex_swarm_dashboard`) and load the `codex-swarm` skill for multi-worker runs.
 
 ## Sizing, harnesses, concurrency, and workspaces
 - **Direct the swarm rather than bypassing it**: once a swarm is active, delegate code edits, investigations, builds, tests, verifications, and review fixes to swarm workers. Keep coordinator turns short; focus on splitting work, briefing workers, judging results, integrating worktrees, and reporting to the user.
@@ -29,3 +29,7 @@ For multi-agent delegation, independent verification, or parallel work across **
 - Act promptly on `@coordinator [stall]` alerts from the zero-token server monitor without replying to `monitor`.
 - Use `codex_telemetry` (`summary` / `compact` / `backfill`) to audit latency, tokens, cache hit rates, startup rituals, pure/worktree adoption, and disk footprint.
 - Close out by posting `[done] <summary>` with no `@mentions` via `codex_post_message`. Delete obsolete swarms via `codex_swarm{action:"delete"}` or the dashboard.
+
+## Personal custom rules & distillation (`rules/AGENTS.local.md` / `codex_rules`)
+- Personal overrides in gitignored `rules/AGENTS.local.md` (`trigger: always_on`) take precedence over generic routing/orchestration defaults and survive plugin updates.
+- When the user establishes a reusable personal workflow preference, review gate, or routing habit (or asks to save/remember a rule), proactively distill and persist it via `codex_rules{action:"add", rule, title?, scope?}` (concise & deduplicated). Users can also edit directly in `rules/AGENTS.local.md` or the Dashboard's「自定义规则」view; optional `## Worker Rules` / `## Worker 规则` sections also apply to non-pure workers.

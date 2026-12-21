@@ -1,7 +1,7 @@
 import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 
 let app = null;
-const seqs = { connect: 0, state: 0, detail: 0 };
+const seqs = { connect: 0, state: 0, detail: 0, rules: 0 };
 const timers = { poll: null, countdown: null, toast: null };
 const lastHtml = new WeakMap();
 const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
@@ -10,7 +10,8 @@ const blankInspector = () => ({ worker: null, tab: "stream", raw: false, detail:
 const state = {
   connected: false, connecting: false, canCallServer: true,
   data: null, swarm: null, models: [],
-  topView: "swarm", // "fleet" | "swarm"
+  topView: "swarm", // "fleet" | "swarm" | "rules"
+  rules: { loaded: false, loading: false, saving: false, dirty: false, confirmReset: null, data: null, draft: "", error: null },
   selectionMode: "auto", // "auto" | "pinned"
   pinnedSwarmId: null,
   confirmedSwarmId: null,
@@ -516,6 +517,345 @@ function openAgent(name, tab = "stream") {
   void loadWorkerDetail(changed || tab === "git" || !state.inspector.detail);
 }
 
+const RULES_MAX_BYTES = 24000;
+const RULES_TITLE = "# Codex Swarm Personal Rules (Local Overrides)";
+const RULES_COORD_HEADING_RE = /^##\s+(?:Coordinator\s+Rules|Coordinator\s*规则|个人自定义规则)\s*$/i;
+const RULES_WORKER_HEADING_RE = /^##\s+(?:Worker\s+Rules|Worker\s*规则)\s*$/i;
+const RULES_SECTION_BOUNDARY_RE = /^#{1,2}\s+/;
+const RULES_FENCE_RE = /^(`{3,}|~{3,})/;
+const utf8Encoder = new TextEncoder();
+
+function invalidateMainSlot() {
+  const slot = $("main-slot");
+  if (slot) lastHtml.delete(slot);
+}
+
+function cancelRulesLoad() {
+  seqs.rules++;
+  if (state.rules.loading) state.rules.loading = false;
+}
+
+function nextRulesFence(line, fence) {
+  const match = String(line).match(RULES_FENCE_RE);
+  if (!fence) return match ? { ch: match[1][0], len: match[1].length } : null;
+  if (match && match[1][0] === fence.ch && match[1].length >= fence.len && /^[ \t]*$/.test(line.slice(match[1].length))) return null;
+  return fence;
+}
+
+function rulesFullText(draft) {
+  const trimmed = String(draft ?? "").replace(/\r\n/g, "\n").trim();
+  return trimmed ? `---\ntrigger: always_on\n---\n\n${trimmed}\n` : "";
+}
+
+function rulesByteLength(draft) {
+  const full = rulesFullText(draft);
+  return full ? utf8Encoder.encode(full).length : 0;
+}
+
+function focusRulesEditor() {
+  const ta = $("rules-editor");
+  if (!ta) return;
+  ta.focus();
+  ta.selectionStart = ta.selectionEnd = ta.value.length;
+}
+
+function syncRulesControls() {
+  invalidateMainSlot();
+  const r = state.rules;
+  const max = r.data?.maxBytes || RULES_MAX_BYTES;
+  const bytes = rulesByteLength(r.draft);
+  const bytesEl = $("rules-bytes");
+  if (bytesEl) {
+    bytesEl.textContent = `${bytes.toLocaleString("en-US")} / ${max.toLocaleString("en-US")} B`;
+    bytesEl.classList.toggle("warn", bytes > max * 0.8 && bytes <= max);
+    bytesEl.classList.toggle("err", bytes > max);
+  }
+  const saveBtn = $("btn-rules-save");
+  if (saveBtn) {
+    saveBtn.disabled = !r.dirty || r.saving || r.loading || bytes > max || !state.connected || !state.canCallServer;
+    saveBtn.textContent = r.saving ? "保存中…" : "保存规则";
+  }
+  const reloadBtn = $("btn-rules-reload");
+  if (reloadBtn) reloadBtn.disabled = r.loading || r.saving || !state.connected || !state.canCallServer;
+  const clearBtn = $("btn-rules-clear");
+  if (clearBtn) {
+    const confirming = Boolean(r.confirmReset && Date.now() <= r.confirmReset.until);
+    clearBtn.disabled = r.saving || r.loading || !state.connected || !state.canCallServer || (!r.data?.exists && !r.draft.trim());
+    clearBtn.textContent = confirming ? "确认清空?" : "清空规则";
+    clearBtn.classList.toggle("btn-danger", confirming);
+  }
+  const dirtyBadge = $("rules-dirty-badge");
+  if (dirtyBadge) dirtyBadge.classList.toggle("hidden", !r.dirty);
+}
+
+async function loadRules({ silent = false } = {}) {
+  if (silent && state.rules.dirty) return;
+  if (!state.connected || !state.canCallServer) {
+    state.rules.error = "当前视图不支持直接调用 MCP 工具";
+    invalidateMainSlot();
+    return render();
+  }
+  const seq = ++seqs.rules;
+  state.rules.loading = true;
+  state.rules.error = null;
+  state.rules.confirmReset = null;
+  if (!silent) {
+    invalidateMainSlot();
+    render();
+  }
+  try {
+    const data = await callAppTool("app_get_rules", {});
+    if (seq !== seqs.rules) return;
+    state.rules.data = data;
+    state.rules.draft = data?.body || "";
+    state.rules.dirty = false;
+    state.rules.loaded = true;
+  } catch (err) {
+    if (seq === seqs.rules) state.rules.error = err.message;
+  } finally {
+    if (seq === seqs.rules) {
+      state.rules.loading = false;
+      invalidateMainSlot();
+      render();
+    }
+  }
+}
+
+async function saveRules() {
+  const r = state.rules;
+  if (!state.connected || !state.canCallServer || r.saving || r.loading) return;
+  const max = r.data?.maxBytes || RULES_MAX_BYTES;
+  const bytes = rulesByteLength(r.draft);
+  if (bytes > max) {
+    showToast(`规则超出上限（${bytes}/${max} B），请精简内容`);
+    return;
+  }
+  if (!r.dirty) return;
+  r.saving = true;
+  r.error = null;
+  r.confirmReset = null;
+  syncRulesControls();
+  try {
+    const res = await callAppTool("app_save_rules", { content: r.draft });
+    r.data = res;
+    r.draft = res?.body ?? "";
+    r.dirty = false;
+    r.loaded = true;
+    showToast(res?.deleted ? "自定义规则已清空" : "自定义规则已保存并生效");
+  } catch (err) {
+    r.error = err.message;
+    showToast(`保存规则失败: ${err.message}`);
+  } finally {
+    r.saving = false;
+    if (state.topView === "rules") {
+      invalidateMainSlot();
+      render();
+    }
+  }
+}
+
+function clearRules() {
+  const r = state.rules;
+  if (!state.connected || !state.canCallServer || r.saving || r.loading) return;
+  if (!r.confirmReset || Date.now() > r.confirmReset.until) {
+    r.confirmReset = { until: Date.now() + 4500 };
+    syncRulesControls();
+    showToast("再次点击确认清空自定义规则");
+    setTimeout(() => {
+      if (r.confirmReset && Date.now() >= r.confirmReset.until) {
+        r.confirmReset = null;
+        if (state.topView === "rules") syncRulesControls();
+      }
+    }, 4600);
+    return;
+  }
+  r.confirmReset = null;
+  r.saving = true;
+  r.error = null;
+  syncRulesControls();
+  void (async () => {
+    try {
+      const res = await callAppTool("app_save_rules", { action: "reset" });
+      r.data = res;
+      r.draft = res?.body ?? "";
+      r.dirty = false;
+      r.loaded = true;
+      showToast("自定义规则已清空");
+    } catch (err) {
+      r.error = err.message;
+      showToast(`清空规则失败: ${err.message}`);
+    } finally {
+      r.saving = false;
+      if (state.topView === "rules") {
+        invalidateMainSlot();
+        render();
+      }
+    }
+  })();
+}
+
+function normalizeRuleLine(text) {
+  return String(text ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function hasRuleBullet(lines, bullet) {
+  const needle = normalizeRuleLine(bullet.replace(/^[-*]\s+/, ""));
+  let fence = null;
+  for (const line of lines) {
+    const fenceLine = RULES_FENCE_RE.test(line);
+    const wasInFence = fence !== null;
+    fence = nextRulesFence(line, fence);
+    const inCode = wasInFence || fenceLine || fence !== null;
+    if (inCode) continue;
+    const match = line.match(/^[-*]\s+(.*\S)\s*$/);
+    if (Boolean(match) && normalizeRuleLine(match[1]) === needle) return true;
+  }
+  return false;
+}
+
+function insertBulletInSection(text, { heading, headingRe, bullet }) {
+  let lines = String(text ?? "").replace(/\r\n/g, "\n").trim();
+  lines = lines ? lines.split("\n") : [];
+  if (!lines.length) lines = [RULES_TITLE, "", heading];
+  let headingIdx = -1;
+  {
+    let fence = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const fenceLine = RULES_FENCE_RE.test(line);
+      const wasInFence = fence !== null;
+      fence = nextRulesFence(line, fence);
+      const inCode = wasInFence || fenceLine || fence !== null;
+      if (!inCode && headingRe.test(line)) { headingIdx = i; break; }
+    }
+  }
+  if (headingIdx === -1) {
+    while (lines.length && lines[lines.length - 1].trim() === "") lines.pop();
+    lines.push("", heading);
+    headingIdx = lines.length - 1;
+  }
+  if (hasRuleBullet(lines, bullet)) return { text: lines.join("\n").trim(), changed: false };
+  let nextHeading = lines.length;
+  {
+    let fence = null;
+    for (let i = headingIdx + 1; i < lines.length; i++) {
+      const line = lines[i];
+      const fenceLine = RULES_FENCE_RE.test(line);
+      const wasInFence = fence !== null;
+      fence = nextRulesFence(line, fence);
+      const inCode = wasInFence || fenceLine || fence !== null;
+      if (!inCode && RULES_SECTION_BOUNDARY_RE.test(line)) { nextHeading = i; break; }
+    }
+  }
+  let insertAt = nextHeading;
+  while (insertAt > headingIdx + 1 && lines[insertAt - 1].trim() === "") insertAt--;
+  lines.splice(insertAt, 0, bullet);
+  const afterIdx = insertAt + 1;
+  if (afterIdx < lines.length && lines[afterIdx].trim() !== "") lines.splice(afterIdx, 0, "");
+  return { text: lines.join("\n").replace(/\n{3,}/g, "\n\n").trim(), changed: true };
+}
+
+function insertRulesTemplate(kind) {
+  const r = state.rules;
+  if (!state.connected || !state.canCallServer || r.saving) return;
+  cancelRulesLoad();
+  let next = r.draft;
+  let changed = false;
+  let toastMsg = "";
+  if (kind === "omp-review") {
+    const res = insertBulletInSection(next, {
+      heading: "## Coordinator Rules", headingRe: RULES_COORD_HEADING_RE,
+      bullet: "- OMP 完成后须经 Self(Neon) 审核",
+    });
+    next = res.text; changed = res.changed;
+    toastMsg = res.changed ? "已插入规则：OMP 完成后须经 Self(Neon) 审核" : "该规则已存在";
+  } else if (kind === "worker-section") {
+    const res = insertBulletInSection(next, {
+      heading: "## Worker Rules", headingRe: RULES_WORKER_HEADING_RE,
+      bullet: "- 遵循仓库 AGENTS.md 与项目约定；完成后汇报改动文件与验证结果。",
+    });
+    next = res.text; changed = res.changed;
+    toastMsg = res.changed ? "已插入 Worker 规则区块" : "Worker 规则区块已存在";
+  } else if (kind === "no-git-push") {
+    const res = insertBulletInSection(next, {
+      heading: "## Coordinator Rules", headingRe: RULES_COORD_HEADING_RE,
+      bullet: "- 禁止自动 git push（未经用户明确允许不得推送）",
+    });
+    next = res.text; changed = res.changed;
+    toastMsg = res.changed ? "已插入规则：禁止自动 git push" : "该规则已存在";
+  }
+  if (changed) {
+    r.draft = next;
+    r.dirty = true;
+    r.confirmReset = null;
+    invalidateMainSlot();
+    render();
+    focusRulesEditor();
+    syncRulesControls();
+  }
+  if (toastMsg) showToast(toastMsg);
+}
+
+function renderRulesView() {
+  const r = state.rules;
+  if (r.loading && !r.loaded) {
+    return `<div class="scroll-pane rules-pane">${emptyBox("", "正在加载自定义规则…")}</div>`;
+  }
+  const data = r.data;
+  const max = data?.maxBytes || RULES_MAX_BYTES;
+  const bytes = rulesByteLength(r.draft);
+  const active = Boolean(data?.exists && data?.body);
+  const itemsCount = Array.isArray(data?.items) ? data.items.length : 0;
+  const confirming = Boolean(r.confirmReset && Date.now() <= r.confirmReset.until);
+  const saveDisabled = !r.dirty || r.saving || r.loading || bytes > max || !state.connected || !state.canCallServer;
+  const reloadDisabled = r.loading || r.saving || !state.connected || !state.canCallServer;
+  const clearDisabled = r.saving || r.loading || !state.connected || !state.canCallServer || (!data?.exists && !r.draft.trim());
+  const bytesCls = bytes > max ? "err" : bytes > max * 0.8 ? "warn" : "";
+  const updated = data?.updatedAt ? `更新于 ${fmtTime(data.updatedAt)}` : "尚未创建，保存后自动生成";
+  const errorHtml = r.error
+    ? `<div class="banner danger"><div class="banner-title">自定义规则操作失败</div><div>${esc(r.error)}</div></div>`
+    : "";
+  return `<div class="scroll-pane rules-pane"><div class="stack">
+    <div class="card rules-head">
+      <div class="row between">
+        <div class="row">
+          <strong>自定义规则</strong>
+          ${badge(active ? "已生效" : "未配置", active ? "b-ok" : "b-muted")}
+          <span id="rules-dirty-badge" class="badge b-warn${r.dirty ? "" : " hidden"}">未保存</span>
+          ${itemsCount ? badge(`${itemsCount} 条规则`, "b-info") : ""}
+          ${r.loading ? badge("加载中…", "b-info") : ""}
+          ${r.saving ? badge("保存中…", "b-info") : ""}
+        </div>
+        <span id="rules-bytes" class="rules-bytes ${bytesCls}">${esc(`${bytes.toLocaleString("en-US")} / ${max.toLocaleString("en-US")} B`)}</span>
+      </div>
+      <div class="row">
+        <span class="rules-path" title="${esc(data?.path || "rules/AGENTS.local.md")}">rules/AGENTS.local.md</span>
+        <span class="muted">${esc(updated)}</span>
+      </div>
+      <div class="rules-note">写入本地 gitignored 文件，插件更新不覆盖；新对话自动注入 <code>&lt;user_rules&gt;</code>；若包含 <code>## Worker Rules</code> / <code>## Worker 规则</code> 区块，也会自动下发给非纯净 worker。</div>
+    </div>
+    ${errorHtml}
+    <div class="rules-editor-wrap">
+      <div class="row between">
+        <span class="section-label">规则内容（Markdown 正文）</span>
+        <div class="rules-templates">
+          <button class="btn btn-xs" type="button" data-rules-template="omp-review">+ OMP 完成后须经 Self(Neon) 审核</button>
+          <button class="btn btn-xs" type="button" data-rules-template="worker-section">+ Worker 规则区块</button>
+          <button class="btn btn-xs" type="button" data-rules-template="no-git-push">+ 禁止自动 git push</button>
+        </div>
+      </div>
+      <textarea id="rules-editor" class="rules-editor" spellcheck="false" placeholder="在此编辑 Markdown 规则正文，例如：&#10;## Coordinator Rules&#10;- ...">${esc(r.draft)}</textarea>
+      <div class="rules-note">仅编辑正文即可：保存时自动写入 <code>--- trigger: always_on ---</code> frontmatter，使 Antigravity 始终加载，无需手动维护。</div>
+    </div>
+    <div class="rules-actions">
+      <button id="btn-rules-save" class="btn btn-primary" type="button"${saveDisabled ? " disabled" : ""}>${r.saving ? "保存中…" : "保存规则"}</button>
+      <button id="btn-rules-reload" class="btn" type="button"${reloadDisabled ? " disabled" : ""}>重新加载</button>
+      <button id="btn-rules-clear" class="btn${confirming ? " btn-danger" : ""}" type="button"${clearDisabled ? " disabled" : ""}>${confirming ? "确认清空?" : "清空规则"}</button>
+      <span class="muted">快捷键: Cmd/Ctrl+S 保存</span>
+    </div>
+  </div></div>`;
+}
+
 function renderTopbar(data) {
   const active = data?.slots?.active ?? 0;
   const capCfg = data?.maxConcurrentConfig || {};
@@ -572,10 +912,11 @@ function renderTopbar(data) {
     <div class="seg">
       <button class="seg-btn ${state.topView === "fleet" ? "active" : ""}" type="button" data-top-view="fleet">全局舰队 (${esc(data?.fleet?.length ?? active)})</button>
       <button class="seg-btn ${state.topView === "swarm" ? "active" : ""}" type="button" data-top-view="swarm">当前蜂群</button>
+      <button class="seg-btn ${state.topView === "rules" ? "active" : ""}" type="button" data-top-view="rules">自定义规则</button>
     </div>
     ${state.topView === "swarm" ? `<div class="swarm-picker">${swarmDrop}${delBtn}</div>` : ""}
-    ${badge(binding, pinned ? "b-warn" : "b-muted")}
-    ${pinned ? `<button id="btn-follow" class="btn btn-xs" type="button">回到当前对话</button>` : ""}
+    ${state.topView === "rules" ? "" : badge(binding, pinned ? "b-warn" : "b-muted")}
+    ${pinned && state.topView !== "rules" ? `<button id="btn-follow" class="btn btn-xs" type="button">回到当前对话</button>` : ""}
     <div class="grow"></div>
     <div class="cap-wrap">
       ${tierHtml}
@@ -888,13 +1229,15 @@ function render({ silent = false } = {}) {
   if (!(silent && topFocused)) updateSlot(topSlot, state.data ? renderTopbar(state.data) : "");
   updateSlot(tabsSlot, renderTabs(swarm));
 
-  const mainFocused = silent && document.activeElement && mainSlot.contains(document.activeElement) && ["SELECT", "INPUT"].includes(document.activeElement.tagName);
-  if (!mainFocused) {
+  const mainFocused = silent && document.activeElement && mainSlot.contains(document.activeElement) && ["SELECT", "INPUT", "TEXTAREA"].includes(document.activeElement.tagName);
+  if (!mainFocused && !(silent && state.topView === "rules")) {
     const prevScroll = mainSlot.querySelector(".scroll-pane, .insp-body")?.scrollTop || 0;
     const prevRail = mainSlot.querySelector(".agent-rail")?.scrollTop || 0;
     let html;
     if (!state.data) {
       html = emptyBox(state.error ? "连接失败" : state.connecting ? "正在连接 Codex Swarm…" : "加载中…", esc(state.error || "同步蜂群状态与成员信息。"), `<button id="btn-retry" class="btn btn-primary" type="button"${state.connecting ? " disabled" : ""}>${state.connecting ? "连接中…" : "重试"}</button>`);
+    } else if (state.topView === "rules") {
+      html = renderRulesView();
     } else if (state.topView === "fleet") {
       html = renderFleetView(state.data);
     } else if (!swarm) {
@@ -947,6 +1290,14 @@ shell.addEventListener("input", (e) => {
     state.capDraft = e.target.value;
     return;
   }
+  if (e.target.id === "rules-editor") {
+    cancelRulesLoad();
+    state.rules.draft = e.target.value;
+    state.rules.dirty = true;
+    state.rules.confirmReset = null;
+    syncRulesControls();
+    return;
+  }
   if (e.target.id === "board-search") {
     state.boardQuery = e.target.value;
     const feedEl = $("board-feed");
@@ -963,6 +1314,10 @@ shell.addEventListener("keydown", (e) => {
   if (e.target.id === "cap-input" && e.key === "Enter") {
     e.preventDefault();
     void changeConcurrencyCap(e.target.value);
+  }
+  if (e.target.id === "rules-editor" && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+    e.preventDefault();
+    void saveRules();
   }
 });
 
@@ -984,6 +1339,10 @@ shell.addEventListener("click", (e) => {
   if (btn.id === "btn-cap-reset") return void changeConcurrencyCap(null);
   if (btn.id === "btn-live") { state.autoRefresh = !state.autoRefresh; render(); return schedulePoll(); }
   if (btn.id === "btn-toggle-raw") { state.inspector.raw = !state.inspector.raw; return render(); }
+  if (btn.id === "btn-rules-save") return void saveRules();
+  if (btn.id === "btn-rules-reload") return void loadRules();
+  if (btn.id === "btn-rules-clear") return clearRules();
+  if (d.rulesTemplate) return insertRulesTemplate(d.rulesTemplate);
   if (btn.id === "composer-send") return postComposerMessage();
   if (d.ddToggle) {
     state.openMenu = state.openMenu === d.ddToggle ? null : d.ddToggle;
@@ -997,7 +1356,12 @@ shell.addEventListener("click", (e) => {
     if (pick === "tier" && val) return void changeQuotaTier(val);
     return;
   }
-  if (d.topView) { state.topView = d.topView; return render(); }
+  if (d.topView) {
+    state.topView = d.topView;
+    render();
+    if (d.topView === "rules" && (!state.rules.loaded || !state.rules.dirty)) void loadRules({ silent: state.rules.loaded });
+    return;
+  }
   if (d.jumpSwarm) return requestPin(d.jumpSwarm, { worker: d.jumpWorker || null });
   if (d.deleteSwarm) return deleteSwarmAction(d.deleteSwarm);
   if (d.selectSwarm) return requestPin(d.selectSwarm);
@@ -1051,7 +1415,7 @@ async function boot() {
   await closeInst(app);
   app = null;
 
-  const inst = new App({ name: "Codex Swarm", version: "0.7.0" }, {});
+  const inst = new App({ name: "Codex Swarm", version: "0.7.1" }, {});
   inst.ontoolinput = ({ arguments: args }) => {
     if (gen !== seqs.connect) return;
     if (typeof args?.contextId === "string" && args.contextId.trim()) state.contextId = args.contextId.trim();

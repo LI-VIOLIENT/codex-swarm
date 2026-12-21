@@ -4,6 +4,9 @@
 # UI build dependencies (ui/dist/dashboard.html is prebuilt for zero-install plugin usage)
 ui/node_modules/
 
+# Machine-local personal swarm rules (preserved across plugin updates)
+rules/AGENTS.local.md
+
 # OS & temporary files
 .DS_Store
 *.log

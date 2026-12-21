@@ -17,6 +17,7 @@ A swarm runs local peer workers across **Codex (`codex`)**, **Claude Code (`clau
 | `codex_read_board` | Read posts (`since`, `seqs`, `limit`, `channel`) or the cursor table (`status: true`) |
 | `codex_swarm_wait` | Event-driven wait (`since`, `mentions_only`, `timeoutSec` up to 145s over MCP) |
 | `codex_telemetry` | Structured audit summary (`days`), gzip log compaction (`compact`), historical backfill (`backfill`) |
+| `codex_rules` | `get` / `add` / `set` / `remove` / `reset` personal custom rules in gitignored `rules/AGENTS.local.md` (`trigger: always_on`; optional `## Worker Rules` / `## Worker 规则` section applies to non-pure workers) |
 | `codex_swarm_dashboard` | Open or refresh the live dashboard (`swarmId?`, `contextId?`) |
 
 ## Your role as coordinator
@@ -72,6 +73,10 @@ Pass `pure: true` on `codex_worker_add` — or `defaultPure: true` on `codex_swa
 - Zero `claude-mem` memories, zero hooks, zero plugins, zero user `config.toml` / `.rules` injection.
 - Routing-group models (`auto/*`, `group/*`) and `-p <profile>` are incompatible with `--ignore-user-config`: omit `model` for the default direct model or pass a direct model slug (inherited routing-group `defaultModel` is automatically stripped).
 - Pure workers are strictly one-shot (`canResume: false`, cannot be forked or model-swapped).
+
+### Custom rules & distillation
+
+Personal overrides live in gitignored `rules/AGENTS.local.md` (`trigger: always_on`) and take precedence over generic routing/orchestration defaults while surviving plugin updates. When the user establishes a reusable personal workflow preference, review gate, or routing habit (or asks to save/remember a rule), proactively distill and persist it with `codex_rules{action:"add", rule:"...", title:"...", scope:"coordinator"|"worker"}` (concise, deduplicated). Users can also edit directly in `rules/AGENTS.local.md` or the Dashboard's「自定义规则」view. An optional `## Worker Rules` / `## Worker 规则` section is injected into non-pure workers only (`pure: true` workers never receive custom rules).
 
 ## Workspaces, automatic write isolation, and integration
 

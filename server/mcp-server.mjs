@@ -9,6 +9,14 @@ import {
   MAX_CONCURRENT_LIMIT,
   QUOTA_TIERS,
 } from "./quota-tiers.mjs";
+import {
+  addCustomRule,
+  getCustomRules,
+  MAX_WORKER_RULES_BYTES,
+  removeCustomRule,
+  resetCustomRules,
+  setCustomRules,
+} from "./rules.mjs";
 import { SwarmRuntime } from "./runtime.mjs";
 import {
   backfillHistoricalTelemetry,
@@ -23,7 +31,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(__dirname, "..");
 
 const SERVER_NAME = "codex-swarm";
-const SERVER_VERSION = "0.7.0";
+const SERVER_VERSION = "0.7.1";
 export const APP_URI = "ui://codex-swarm/dashboard.html";
 export const APP_MIME_TYPE = "text/html;profile=mcp-app";
 const PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"]);
@@ -103,6 +111,16 @@ export const TOOLS = [
     }
   ),
   toolDef(
+    "codex_rules",
+    "Read, distill/add, replace, remove, or reset personal custom swarm rules stored in gitignored rules/AGENTS.local.md (trigger: always_on, auto-loaded by Antigravity and preserved across plugin updates; optional ## Worker Rules / ## Worker 规则 section also applies to non-pure workers).",
+    {
+      action: { type: "string", enum: ["get", "add", "set", "remove", "reset"] },
+      rule: S, title: S, scope: { type: "string", enum: ["coordinator", "worker"] },
+      content: S, index: I(1, 500), match: S,
+    },
+    ["action"]
+  ),
+  toolDef(
     "codex_swarm_dashboard",
     "Open or refresh the Codex Swarm live dashboard in Antigravity's side pane or sidebar (Global Fleet, Session-Bound Overview, Agents Conversation Stream, Channels/Board, 1..64 Concurrency Cap).",
     { swarmId: S, contextId: S, swarmLimit: I(1, 200) }, null,
@@ -132,6 +150,10 @@ export const TOOLS = [
     maxConcurrent: I(1, MAX_CONCURRENT_LIMIT), reset: B,
   }, null, { _meta: APP_ONLY }),
   toolDef("app_delete_swarm", "Delete a swarm session and clean up its workers/worktrees from the dashboard UI (app-only).", { swarmId: { type: "string", minLength: 1 } }, ["swarmId"], { _meta: APP_ONLY }),
+  toolDef("app_get_rules", "Fetch personal custom swarm rules from rules/AGENTS.local.md (app-only).", {}, null, { _meta: APP_ONLY }),
+  toolDef("app_save_rules", "Save, add, or reset personal custom swarm rules in rules/AGENTS.local.md from the dashboard UI (app-only).", {
+    content: S, action: S, rule: S, title: S, scope: S,
+  }, null, { _meta: APP_ONLY }),
 ];
 
 export function resolveDataDir(explicitDir) {
@@ -425,6 +447,36 @@ function parseStringList(val, splitNewlines = false) {
   return trimmed.split(splitNewlines ? /\r?\n/ : /[\s,]+/).map((s) => s.trim()).filter(Boolean);
 }
 
+const rulesOptionsFor = (runtime) => (runtime?.rulesFile ? { rulesFile: runtime.rulesFile } : {});
+
+function formatCustomRulesResult(action, res) {
+  if (action === "get") {
+    const status = res.exists ? "active" : "not configured";
+    const lines = [
+      `Custom rules: ${res.path} (${status}, ${res.bytes}/${res.maxBytes} bytes${res.items.length ? `, ${res.items.length} rule(s)` : ""})`,
+      ...res.items.map((it) => `  ${it.index}. [${it.section}] ${it.text}`),
+    ];
+    if (res.workerRules) lines.push(`Worker rules: ${res.workerRules.split("\n").length} line(s), ${Buffer.byteLength(res.workerRules, "utf8")}/${MAX_WORKER_RULES_BYTES} bytes`);
+    if (!res.items.length && res.body) lines.push("--- body ---", res.body);
+    return lines.join("\n");
+  }
+  if (action === "add") {
+    return res.duplicate
+      ? `Duplicate rule ignored (already present in ${res.path}).`
+      : `Added rule to ${res.path} (${res.items.length} rule(s), ${res.bytes}/${res.maxBytes} bytes).`;
+  }
+  if (action === "set") {
+    return res.deleted
+      ? `Custom rules cleared (${res.path} removed).`
+      : `Saved custom rules to ${res.path} (${res.bytes}/${res.maxBytes} bytes).`;
+  }
+  if (action === "remove") {
+    return `Removed rule "${res.removed}" (${res.items.length} remaining; ${res.exists ? `${res.bytes}/${res.maxBytes} bytes` : "file deleted"}).`;
+  }
+  if (action === "reset") return `Custom rules reset (${res.path} removed).`;
+  return JSON.stringify(res);
+}
+
 export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait = false } = {}) {
   const merged = rawArgs?.options && typeof rawArgs.options === "object" ? { ...rawArgs.options, ...rawArgs } : { ...rawArgs };
   if (typeof merged.tasks === "string") merged.tasks = parseStringList(merged.tasks, true);
@@ -468,6 +520,18 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
       const res = await runtime.waitForBoard(args.swarmId, { ...args, maxTimeoutSec: allowLongWait ? 3600 : 145 });
       const working = res.status.members.filter((m) => m.role !== "coordinator" && m.state === "working").map((m) => m.name);
       return [`codex_swarm_wait ${res.timedOut ? "TIMED OUT" : `WOKE (${res.messages.length} new)`} | swarm=${res.swarmId} head=#${res.head} | working=[${working.join(",")}]`, ...(res.messages.length ? formatPosts(res.messages) : ["(no new matching posts)"])].join("\n");
+    }
+    case "codex_rules": {
+      const rulesOpts = rulesOptionsFor(runtime);
+      const action = args.action || "get";
+      let res;
+      if (action === "get") res = getCustomRules(rulesOpts);
+      else if (action === "add") res = addCustomRule({ rule: args.rule, title: args.title, scope: args.scope || "coordinator" }, rulesOpts);
+      else if (action === "set") res = setCustomRules({ content: args.content }, rulesOpts);
+      else if (action === "remove") res = removeCustomRule({ index: args.index, match: args.match }, rulesOpts);
+      else if (action === "reset") res = resetCustomRules(rulesOpts);
+      else throw new Error(`Unsupported codex_rules action "${action}".`);
+      return { text: formatCustomRulesResult(action, res), structuredContent: res };
     }
     case "codex_telemetry":
     case "swarm_telemetry": {
@@ -536,6 +600,20 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
     case "app_delete_swarm": {
       const res = await runtime.deleteSwarm(args.swarmId);
       return { text: `Deleted swarm ${res.deleted}`, structuredContent: res };
+    }
+    case "app_get_rules": {
+      const res = getCustomRules(rulesOptionsFor(runtime));
+      return { text: `Custom rules (${res.exists ? `${res.bytes}/${res.maxBytes} bytes` : "not configured"})`, structuredContent: res };
+    }
+    case "app_save_rules": {
+      const rulesOpts = rulesOptionsFor(runtime);
+      const action = args.action || (args.rule !== undefined ? "add" : "set");
+      let res;
+      if (action === "reset") res = resetCustomRules(rulesOpts);
+      else if (action === "add") res = addCustomRule({ rule: args.rule, title: args.title, scope: args.scope || "coordinator" }, rulesOpts);
+      else if (action === "set" || action === "save") res = setCustomRules({ content: args.content }, rulesOpts);
+      else throw new Error(`Unsupported app_save_rules action "${action}".`);
+      return { text: formatCustomRulesResult(action === "save" ? "set" : action, res), structuredContent: res };
     }
     default:
       throw new Error(`Unknown tool "${name}".`);
@@ -675,12 +753,14 @@ async function runCli(dataDir, argv) {
   if (!cmd || cmd === "--help" || cmd === "-h") {
     console.log(
       [
-        "codex-swarm v0.6.0 CLI",
+        `${SERVER_NAME} v${SERVER_VERSION} CLI`,
         "Usage:",
         "  node server/mcp-server.mjs [--data-dir <dir>] --cli <tool> [<json> | --stdin | --file <path>]",
         "  node server/mcp-server.mjs --cli set_tier pro200",
         "  node server/mcp-server.mjs --cli set_concurrency 32",
         "  node server/mcp-server.mjs --cli set_concurrency auto",
+        "  node server/mcp-server.mjs --cli rules '{\"action\":\"get\"}'",
+        "  node server/mcp-server.mjs --cli codex_rules '{\"action\":\"get\"}'",
         "  node server/mcp-server.mjs --cli telemetry '{\"days\":7}'",
         "  node server/mcp-server.mjs --cli compact_logs '{\"dryRun\":true}'",
         "  node server/mcp-server.mjs --cli backfill_telemetry",
@@ -707,6 +787,7 @@ async function runCli(dataDir, argv) {
     else if (cmd === "telemetry") { toolName = "codex_telemetry"; toolArgs = { action: "summary", ...parsed }; }
     else if (cmd === "compact_logs") { toolName = "codex_telemetry"; toolArgs = { action: "compact", ...parsed }; }
     else if (cmd === "backfill_telemetry") { toolName = "codex_telemetry"; toolArgs = { action: "backfill", ...parsed }; }
+    else if (cmd === "rules") { toolName = "codex_rules"; toolArgs = { action: "get", ...parsed }; }
     const out = await executeToolTracked(runtime, toolName, toolArgs, { allowLongWait: true });
     console.log(typeof out === "string" ? out : out.text);
   } finally {

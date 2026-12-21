@@ -23,6 +23,7 @@ import {
   setMaxConcurrent,
   setQuotaTier,
 } from "./quota-tiers.mjs";
+import { getCustomRules } from "./rules.mjs";
 import { CrossProcessSlotPool } from "./slot-lock.mjs";
 import { recordRuntimeTurnTelemetry } from "./telemetry.mjs";
 import {
@@ -103,7 +104,7 @@ function backendFor(harness, pure) {
   return pure ? "exec" : "app-server";
 }
 
-function buildWorkerInstructions(session, m) {
+function buildWorkerInstructions(session, m, opts = {}) {
   const adder = m.addedBy || "coordinator";
   const harness = m.harness || "codex";
   const hLabel = HARNESS_META[harness]?.label || "Codex";
@@ -122,19 +123,25 @@ ${ws}
   const roHint = m.sandbox === "read-only" && harness !== "codex" && harness !== "dsh"
     ? "\n- Read-only mode: Bash and file-editing tools are disabled; use your native file reading/search tools (Read/Glob/Grep) directly and do NOT call Bash."
     : "";
-  return `You are @${m.name}, a ${hLabel} worker in Swarm "${session.meta.title}". Added by: @${adder} | Sandbox: ${m.sandbox} | Channels: ${m.channels.map((c) => `#${c}`).join(", ")}
+  const base = `You are @${m.name}, a ${hLabel} worker in Swarm "${session.meta.title}". Added by: @${adder} | Sandbox: ${m.sandbox} | Channels: ${m.channels.map((c) => `#${c}`).join(", ")}
 ${ws}
 ${toolHint}${roHint}
 - Start immediately; never post greetings and skip redundant startup rituals. Never run interactive stdin loops, REPLs, python3 -i, for line in sys.stdin, stty, or pagers; use one-shot commands only.
 - Tag ONLY the next peer (@peer) or @${adder} via \`post_message\`; prefix completion posts with \`[done]\`, then END your turn.
 - Ending your turn parks you at zero cost until @mentioned again; never poll \`read_board\`. Cite posts by \`#seq\`.
 - Helpers you add should report to @${m.name}; integrate their work and \`kill\` them before finishing.`;
+  let workerRules = "";
+  try {
+    ({ workerRules } = getCustomRules({ rulesFile: opts.rulesFile }));
+  } catch {}
+  return workerRules ? `${base}\n\n## Custom Worker Rules (from AGENTS.local.md)\n${workerRules}` : base;
 }
 
 export class SwarmRuntime {
   constructor(dataDir, opts = {}) {
     this.dataDir = path.resolve(dataDir);
     this.cliMode = Boolean(opts.cliMode);
+    this.rulesFile = opts.rulesFile ? path.resolve(opts.rulesFile) : null;
     this.board = new BoardStore(this.dataDir, { normalizeOnLoad: !this.cliMode });
     this.slots = new CrossProcessSlotPool(this.dataDir);
     this.appServer = opts.appServer || new AppServerClient({
@@ -924,7 +931,7 @@ export class SwarmRuntime {
     assert(driver, `Unsupported harness "${harness}".`);
     const key = workerKey(swarmId, name);
     const cwd = member.workspace?.actualCwd || session.meta.cwd;
-    const instructions = buildWorkerInstructions(session, member);
+    const instructions = buildWorkerInstructions(session, member, { rulesFile: this.rulesFile });
     const hLabel = HARNESS_META[harness]?.label || harness;
 
     let bridgeSocketPath = null;
@@ -1027,7 +1034,7 @@ export class SwarmRuntime {
 
   async _runPureTurn(session, member, ws, text) {
     const swarmId = session.swarmId, name = member.name, cwd = member.workspace?.actualCwd || session.meta.cwd;
-    const instructions = buildWorkerInstructions(session, member);
+    const instructions = buildWorkerInstructions(session, member, { rulesFile: this.rulesFile });
     const fullPrompt = `${instructions}\n\n${text}`;
     const lastMessageFile = path.join(session.dir, "pure", `${name}-t${(member.turns || 0) + 1}.last.md`);
     const checkoutId = getGitCheckoutIdentity(cwd);
@@ -1072,7 +1079,7 @@ export class SwarmRuntime {
     const swarmId = session.swarmId, name = member.name, cwd = member.workspace?.actualCwd || session.meta.cwd;
     let threadId = member.threadId;
     if (!threadId) {
-      const instructions = buildWorkerInstructions(session, member);
+      const instructions = buildWorkerInstructions(session, member, { rulesFile: this.rulesFile });
       const opened = member.forkParent
         ? await this.appServer.forkThread({ threadId: session.members[member.forkParent].threadId, cwd, sandbox: member.sandbox, model: member.model, developerInstructions: instructions })
         : await this.appServer.startThread({ cwd, sandbox: member.sandbox, model: member.model, developerInstructions: instructions, dynamicTools: WORKER_DYNAMIC_TOOLS });
