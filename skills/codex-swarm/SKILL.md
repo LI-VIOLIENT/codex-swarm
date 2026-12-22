@@ -24,7 +24,7 @@ A swarm runs local peer workers across **Codex (`codex`)**, **Claude Code (`clau
 
 Direct the swarm rather than bypassing it: delegate code edits, investigations, builds, tests, verifications, and review fixes to Codex workers. Pass the same `contextId` on tool calls within a conversation so multiple chats stay strictly isolated.
 
-Global concurrency is shared across all processes via `.budget.lock` (1–64 custom cap via `codex_swarm{action:"set_concurrency"}`, the dashboard topbar, `--cli set_concurrency`, or `CODEX_SWARM_MAX_CONCURRENT`; quota tiers `plus`: 4, `pro100`: 12, `pro200`: 20, `pro500`/`unlimited`: 24 all default to `effort: "medium"`). Selecting a tier resets any custom cap to that tier's default. Worker default effort is harness-specific: `omp` defaults to `"max"`, while other harnesses default to `"medium"`.
+Global concurrency is shared across all processes via `.budget.lock` (1–64 custom cap via `codex_swarm{action:"set_concurrency"}`, the dashboard topbar, `--cli set_concurrency`, or `CODEX_SWARM_MAX_CONCURRENT`; quota tiers `plus`: 4, `pro100`: 12, `pro200`: 20, `pro500`/`unlimited`: 24 all default to `effort: "medium"`). Selecting a tier resets any custom cap to that tier's default. Worker default effort is harness-specific: `omp` and `dsh` default to `"max"`, while other harnesses default to `"medium"`.
 
 ## Start the swarm
 
@@ -40,7 +40,7 @@ Global concurrency is shared across all processes via `.budget.lock` (1–64 cus
 ```
 
 - Pass `tasks` (distinct slices) or `n` (homogeneous copies, up to 64) to spawn `<name>-1`..`<name>-<k>`.
-- Default worker effort is harness-specific: `omp` defaults to `effort: "max"`; `codex`, `claude`, `pi`, and `dsh` default to `"medium"` (a swarm `defaultEffort` applies only to workers on the swarm's `defaultHarness`). Reserve `high` / `xhigh` for deep diagnosis or critical audits.
+- Default worker effort is harness-specific: `omp` and `dsh` default to `effort: "max"`; `codex`, `claude`, and `pi` default to `"medium"` (a swarm `defaultEffort` applies only to workers on the swarm's `defaultHarness`). Reserve `high` / `xhigh` for deep diagnosis or critical audits.
 - Pass `fork: "<worker>"` on `codex_worker_add` to branch a warm Codex thread from a `waiting` or `stopped` non-pure worker.
 
 ### Multi-harness workers (`harness: "codex" | "claude" | "pi" | "omp" | "dsh"`)
@@ -49,7 +49,7 @@ Global concurrency is shared across all processes via `.budget.lock` (1–64 cus
 - **`claude`**: `claude -p --input-format stream-json --output-format stream-json` with local Unix-socket MCP bridge (`post_message`, `read_board`, `swarm`), live stdin steering, `--resume` + `--fork-session`, and pure mode (`--no-session-persistence --strict-mcp-config --disable-slash-commands`, plus `--bare` when `ANTHROPIC_API_KEY` is set).
 - **`pi`**: `pi --mode rpc` with `-e pi-board-ext.mjs` native board tools, live `steer`/`abort`, `--session`/`--fork`, `--tools read,grep,find,ls` for `read-only`, and pure mode (`--no-session --no-extensions --no-mcp --no-skills --no-context-files --no-prompt-templates --no-approve`).
 - **`omp`**: `omp --mode=rpc --no-ui` with `-e pi-board-ext.mjs` native board tools, live `steer`/`abort`, session-cloned fork, `--tools=read,grep,glob` for `read-only`, `effort` defaulting to `"max"`, and pure mode (`--no-session --no-extensions --no-skills --no-rules --no-context-files --no-lsp --no-pty`).
-- **`dsh`**: `dsh --profile headless --json --approval-policy never` with `--patch` overlay (`@deepseek-ai/dsh-mcp-client` Board Bridge + `agent-default-model` model/`reasoningEffort`), `--permission-mode` + `--add-dir` for worktree `.git`, `--session-id` resume, and pure mode (disables `agent-instructions`, `skill*`, and `session-persistence-jsonl`).
+- **`dsh`**: `dsh --profile headless --json --approval-policy never` with `--patch` overlay (`@deepseek-ai/dsh-mcp-client` Board Bridge + `agent-default-model` model/`reasoningEffort`), `--permission-mode` + `--add-dir` for worktree `.git`, `--session-id` resume, `effort` defaulting to `"max"`, and pure mode (disables `agent-instructions`, `skill*`, and `session-persistence-jsonl`).
 
 All 5 harnesses share the same `.budget.lock` (1–64 concurrency), automatic Git worktree write isolation, peer ping-pong circuit breaker, stall monitor, and daily telemetry (`adoption.harnesses`).
 
@@ -59,10 +59,10 @@ All 5 harnesses share the same `.budget.lock` (1–64 concurrency), automatic Gi
 | --- | --- | --- |
 | **Built-in subagent** (`invoke_subagent`) | Fast web & doc research, frontier/design exploration, spec drafting, cross-checking & synthesis | Fastest turnaround and lowest token overhead for research/design; use `self` when web/shell/writes are needed. |
 | **`omp`** | General coding, rapid prototyping, data extraction/ETL, focused codebase reading & reviews | Best speed-to-token ratio among swarm harnesses for parallel implementation and read-only audits. |
+| **`dsh`** | General coding, rapid prototyping, data extraction/ETL, focused codebase reading & reviews | Best speed-to-token ratio among swarm harnesses for parallel implementation and read-only audits (`deepseek-v4.1-flash-1214`); native sandbox presets + `--add-dir` worktree support (`--session-id` resume; no live steer or session fork). |
 | **`claude`** | Rigorous verification, test/ablation writing, evidence archiving, spec compliance & `claude-mem`-aware work | `read-only` disables `Bash` (uses `Read`/`Glob`/`Grep` + `claude-mem` read tools); `workspace-write` allows `Bash` + edits. |
 | **`codex`** | Shell-heavy multi-directory scanning, deep iterative debugging, complex build/test/fix loops | Native read-only shell sandbox makes batch file/repo inspection fast; higher token budget on long iterations. |
 | **`pi`** | Lightweight general-purpose RPC worker | Lean alternative when spreading load across harnesses. |
-| **`dsh`** | DeepSeek-native coding, analysis, and parallel audits | Added as the native harness for DeepSeek models (`deepseek-flash` / `deepseek-v4-flash` / `deepseek-v4-pro`); native sandbox presets + `--add-dir` worktree support (`--session-id` resume; no live steer or session fork). |
 
 ### Pure zero-memory workers (`pure: true`)
 

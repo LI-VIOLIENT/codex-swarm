@@ -40,7 +40,7 @@ const SANDBOX_RANK = { "read-only": 0, "workspace-write": 1, "danger-full-access
 const EFFORT_LEVELS = new Set(["low", "medium", "high", "xhigh", "max", "ultra"]);
 const RETRY_CAPS_MS = [3_000, 8_000, 18_000, 36_000, 72_000, 144_000];
 const DEFAULT_EFFORT = "medium";
-const HARNESS_DEFAULT_EFFORT = Object.freeze({ omp: "max" });
+const HARNESS_DEFAULT_EFFORT = Object.freeze({ omp: "max", dsh: "max" });
 function defaultEffortForHarness(harness) { return HARNESS_DEFAULT_EFFORT[harness] || DEFAULT_EFFORT; }
 const STARTUP_RITUAL_RE = /\bRTK\.md\b|mem-search|claude-mem/i;
 const INTERACTIVE_CMD_RE = /\bpython3?\b[^\n]*\s-i\b|for\s+\w+\s+in\s+sys\.stdin\b|\bstty\s+-echo\b/i;
