@@ -9,7 +9,7 @@ A swarm runs local peer workers across **Codex (`codex`)**, **Claude Code (`clau
 
 | Tool | Purpose |
 | --- | --- |
-| `codex_swarm` | `title` (`defaultHarness`, `defaultPure`), `status`, `models` (`harness?`), `set_tier`, `set_concurrency` (1–64 / reset), `delete` |
+| `codex_swarm` | `title` (`defaultHarness`, `defaultPure`), `status`, `models` (`harness?`), `discover` (local harnesses/models/onboarding check), `set_tier`, `set_concurrency` (1–64 / reset), `delete` |
 | `codex_worker_add` | Spawn worker(s) (`name`, `brief`, `harness`: `codex`/`claude`/`pi`/`omp`/`dsh`, `n`/`tasks` 1–64, `fork`, `channels`, `workspace`, `sandbox`, `model`, `effort`, `pure`, `allowSharedCheckout`) |
 | `codex_worker_control` | `model` (hot-swap model/effort preserving history), `interrupt` (stop turn), `kill` (permanent + worktree/thread cleanup) |
 | `codex_swarm_ops` | `channel` (`create`/`subscribe`/`unsubscribe`/`list`/`archive`), `merge_check`, `integrate` (`patch`/`merge`, `dryRun`) |
@@ -74,9 +74,17 @@ Pass `pure: true` on `codex_worker_add` — or `defaultPure: true` on `codex_swa
 - Routing-group models (`auto/*`, `group/*`) and `-p <profile>` are incompatible with `--ignore-user-config`: omit `model` for the default direct model or pass a direct model slug (inherited routing-group `defaultModel` is automatically stripped).
 - Pure workers are strictly one-shot (`canResume: false`, cannot be forked or model-swapped).
 
-### Custom rules & distillation
+### First-run onboarding & custom rules (`discover` + `AGENTS.local.md`)
 
-Personal overrides live in gitignored `rules/AGENTS.local.md` (`trigger: always_on`) and take precedence over generic routing/orchestration defaults while surviving plugin updates. When the user establishes a reusable personal workflow preference, review gate, or routing habit (or asks to save/remember a rule), proactively distill and persist it with `codex_rules{action:"add", rule:"...", title:"...", scope:"coordinator"|"worker"}` (concise, deduplicated). Users can also edit directly in `rules/AGENTS.local.md` or the Dashboard's「自定义规则」view. An optional `## Worker Rules` / `## Worker 规则` section is injected into non-pure workers only (`pure: true` workers never receive custom rules).
+Generic role routing above is only a fallback — every user installs a different set of harnesses and models.
+
+1. Before a user's first multi-worker run (or when they ask to set up/reconfigure their swarm), call `codex_swarm{action:"discover"}`. It checks all 5 harnesses in parallel, returns only the locally `ready` harnesses with their detected default models and sandbox tiers, and reports `onboardingRecommended: true` if gitignored `rules/AGENTS.local.md` has no personal rules yet.
+2. When `onboardingRecommended` is true, run a **1-turn** onboarding check instead of assuming defaults:
+   - Present the detected `ready` `harness + defaultModel + sandboxModel` list.
+   - Ask which harnesses the user actively uses, what tasks and permission boundaries (`read-only` analysis/review vs `workspace-write` worktree edits vs coordinator-only merge/external actions) each should own, and which harnesses to exclude.
+   - Save the resulting personal routing rules to `rules/AGENTS.local.md` via `codex_rules{action:"set"}` or `codex_rules{action:"add"}`.
+   - If the user prefers to skip onboarding, never block their task: route only among `ready` harnesses and save a brief default note via `codex_rules` so onboarding is not re-prompted.
+3. Personal overrides in `rules/AGENTS.local.md` (`trigger: always_on`) take precedence over generic routing defaults and survive plugin updates. When the user later establishes a reusable personal workflow preference, review gate, or routing habit, proactively distill and persist it with `codex_rules{action:"add", rule:"...", title:"...", scope:"coordinator"|"worker"}` (concise, deduplicated). Users can also edit directly in `rules/AGENTS.local.md` or the Dashboard's「自定义规则」view. An optional `## Worker Rules` / `## Worker 规则` section is injected into non-pure workers only (`pure: true` workers never receive custom rules).
 
 ## Workspaces, automatic write isolation, and integration
 

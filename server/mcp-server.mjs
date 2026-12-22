@@ -47,9 +47,9 @@ const toolDef = (name, description, properties, required, extra) => ({
 export const TOOLS = [
   toolDef(
     "codex_swarm",
-    "Manage a multi-harness swarm session (codex, claude, pi, omp, dsh): title (create/rename with cwd, contextId, defaultHarness, defaultModel, defaultEffort='medium' or 'max' for omp, defaultPure, tier), status (roster/slots or listAll), models (list models/harnesses, pass harness='codex'|'claude'|'pi'|'omp'|'dsh'), set_tier (resets custom cap), set_concurrency (1..64 or reset=true), or delete (remove swarm + worktrees/threads).",
+    "Manage a multi-harness swarm session (codex, claude, pi, omp, dsh): title (create/rename with cwd, contextId, defaultHarness, defaultModel, defaultEffort='medium' or 'max' for omp, defaultPure, tier), status (roster/slots or listAll), models (list models/harnesses, pass harness='codex'|'claude'|'pi'|'omp'|'dsh'), discover (inspect locally installed harnesses, default models, sandbox tiers, and whether personal rules/AGENTS.local.md onboarding is configured), set_tier (resets custom cap), set_concurrency (1..64 or reset=true), or delete (remove swarm + worktrees/threads).",
     {
-      action: { type: "string", enum: ["title", "status", "models", "set_tier", "set_concurrency", "delete"] },
+      action: { type: "string", enum: ["title", "status", "models", "discover", "set_tier", "set_concurrency", "delete"] },
       swarmId: S, contextId: S, title: S, cwd: S, newSwarm: B,
       defaultHarness: S, harness: S, defaultModel: S, defaultEffort: S, defaultPure: B,
       tier: S, maxConcurrent: I(1, MAX_CONCURRENT_LIMIT), reset: B,
@@ -370,6 +370,25 @@ async function handleSwarmTool(runtime, args) {
         lines.push(`- ${m.slug}${m.isDefault ? " (default)" : ""}${m.isGroup ? " [group]" : ""}${m.reasoningLevels?.length ? ` effort=[${m.reasoningLevels.join(",")}]` : ""}`);
       }
       return lines.join("\n");
+    }
+    case "discover": {
+      const res = await runtime.discoverEnvironment({ fresh: true });
+      const lines = [
+        `Local Harness Discovery (${res.readyHarnesses.length}/${res.harnesses.length} ready):`,
+        ...res.harnesses.map((h) => (
+          h.available
+            ? `- ${h.id} (${h.label}): ready | defaultModel=${h.defaultModel || "(default)"} | defaultEffort=${h.defaultEffort} | sandbox=${h.sandboxModel}${h.error ? ` | note=${h.error}` : ""}`
+            : `- ${h.id} (${h.label}): missing`
+        )),
+        `Personal rules: ${res.rules.path} (${
+          res.rules.hasRoutingRules
+            ? `configured, ${res.rules.ruleCount} rule(s)`
+            : res.rules.hasPersonalRules
+              ? `${res.rules.ruleCount} rule(s), no harness routing rule yet -> first-run onboarding recommended`
+              : "not configured -> first-run onboarding recommended"
+        })`,
+      ];
+      return { text: lines.join("\n"), structuredContent: res };
     }
     case "add": {
       const res = runtime.addWorkers(args.swarmId, "coordinator", args);
@@ -759,6 +778,7 @@ async function runCli(dataDir, argv) {
         "  node server/mcp-server.mjs --cli set_tier pro200",
         "  node server/mcp-server.mjs --cli set_concurrency 32",
         "  node server/mcp-server.mjs --cli set_concurrency auto",
+        "  node server/mcp-server.mjs --cli discover",
         "  node server/mcp-server.mjs --cli rules '{\"action\":\"get\"}'",
         "  node server/mcp-server.mjs --cli codex_rules '{\"action\":\"get\"}'",
         "  node server/mcp-server.mjs --cli telemetry '{\"days\":7}'",
@@ -787,6 +807,7 @@ async function runCli(dataDir, argv) {
     else if (cmd === "telemetry") { toolName = "codex_telemetry"; toolArgs = { action: "summary", ...parsed }; }
     else if (cmd === "compact_logs") { toolName = "codex_telemetry"; toolArgs = { action: "compact", ...parsed }; }
     else if (cmd === "backfill_telemetry") { toolName = "codex_telemetry"; toolArgs = { action: "backfill", ...parsed }; }
+    else if (cmd === "discover") { toolName = "codex_swarm"; toolArgs = { action: "discover", ...parsed }; }
     else if (cmd === "rules") { toolName = "codex_rules"; toolArgs = { action: "get", ...parsed }; }
     const out = await executeToolTracked(runtime, toolName, toolArgs, { allowLongWait: true });
     console.log(typeof out === "string" ? out : out.text);

@@ -583,3 +583,59 @@ test("8. addCustomRule strips leading bullet markers from rules and collapses ne
   assert.ok(!res.body.includes("- - "));
   assert.throws(() => addCustomRule({ rule: "- " }, opts), /non-empty string/);
 });
+
+test("9. codex_swarm discover reports local ready/missing harnesses, default models, and onboarding status", async () => {
+  const dir = mkTmp("cs-discover-9-");
+  const dataDir = path.join(dir, "data");
+  const rulesFile = path.join(dir, "AGENTS.local.md");
+  const fakeBin = path.join(dir, "fake-bin");
+  fs.writeFileSync(fakeBin, "#!/bin/sh\nexit 0\n");
+  fs.chmodSync(fakeBin, 0o755);
+
+  const rt = new SwarmRuntime(dataDir, {
+    rulesFile,
+    dshDriver: {
+      listModels: () => ({ harness: "dsh", defaultModel: "deepseek-v4.1-flash-1214", models: [{ slug: "deepseek-v4.1-flash-1214", isDefault: true }] }),
+      async close() {},
+    },
+  });
+  rt.getHarnesses = () => ({
+    codex: { id: "codex", label: "Codex", available: false, bin: null },
+    claude: { id: "claude", label: "Claude", available: false, bin: null },
+    pi: { id: "pi", label: "Pi", available: false, bin: null },
+    omp: { id: "omp", label: "OMP", available: false, bin: null },
+    dsh: { id: "dsh", label: "DSH", available: true, bin: fakeBin },
+  });
+  try {
+    const before = await executeTool(rt, "codex_swarm", { action: "discover" });
+    assert.ok(before.text.includes("Local Harness Discovery (1/5 ready)"));
+    assert.ok(before.text.includes("- dsh (DSH): ready | defaultModel=deepseek-v4.1-flash-1214"));
+    assert.ok(before.text.includes("- omp (OMP): missing"));
+    assert.ok(before.text.includes("first-run onboarding recommended"));
+    assert.deepEqual(before.structuredContent.readyHarnesses, ["dsh"]);
+    assert.equal(before.structuredContent.missingHarnesses.length, 4);
+    assert.equal(before.structuredContent.onboardingRecommended, true);
+    assert.equal(before.structuredContent.rules.hasPersonalRules, false);
+    assert.equal(before.structuredContent.rules.hasRoutingRules, false);
+
+    // Non-routing personal rules alone still keep onboarding recommended.
+    await executeTool(rt, "codex_rules", { action: "add", rule: "Always review diffs before merge." });
+    const mid = await executeTool(rt, "codex_swarm", { action: "discover" });
+    assert.equal(mid.structuredContent.rules.hasPersonalRules, true);
+    assert.equal(mid.structuredContent.rules.hasRoutingRules, false);
+    assert.equal(mid.structuredContent.onboardingRecommended, true);
+    assert.ok(mid.text.includes("no harness routing rule yet -> first-run onboarding recommended"));
+
+    // Persisting personal harness routing rules marks onboarding as complete.
+    await executeTool(rt, "codex_rules", { action: "add", rule: "Use dsh for batch read-only tasks." });
+    const after = await executeTool(rt, "codex_swarm", { action: "discover" });
+    assert.equal(after.structuredContent.onboardingRecommended, false);
+    assert.equal(after.structuredContent.rules.hasPersonalRules, true);
+    assert.equal(after.structuredContent.rules.hasRoutingRules, true);
+    assert.equal(after.structuredContent.rules.ruleCount, 2);
+    assert.ok(after.text.includes("configured, 2 rule(s)"));
+  } finally {
+    await rt.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -42,6 +42,29 @@ const RETRY_CAPS_MS = [3_000, 8_000, 18_000, 36_000, 72_000, 144_000];
 const DEFAULT_EFFORT = "medium";
 const HARNESS_DEFAULT_EFFORT = Object.freeze({ omp: "max" });
 function defaultEffortForHarness(harness) { return HARNESS_DEFAULT_EFFORT[harness] || DEFAULT_EFFORT; }
+const HARNESS_SANDBOX_MODEL = Object.freeze({
+  codex: "native-os-sandbox",
+  dsh: "native-os-sandbox",
+  claude: "tool-allowlist",
+  pi: "read-only-tools",
+  omp: "read-only-tools",
+});
+const HARNESS_ROUTING_RULE_RE = /\b(?:codex|claude|pi|omp|dsh|deepseek|harness|routing|onboarding)\b|路由|冷启动|初始化|派活/i;
+function hasHarnessRoutingRule(rules) {
+  const raw = Array.isArray(rules?.items) && rules.items.length
+    ? rules.items.map((it) => it.text).join("\n")
+    : String(rules?.body || "").replace(/^#+\s.*$/gm, "");
+  const cleaned = raw.replace(/\bcodex[\s-]swarm\b/gi, "");
+  return HARNESS_ROUTING_RULE_RE.test(cleaned);
+}
+function withTimeout(promise, ms, label) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    if (typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => { if (timer) clearTimeout(timer); });
+}
 const STARTUP_RITUAL_RE = /\bRTK\.md\b|mem-search|claude-mem/i;
 const INTERACTIVE_CMD_RE = /\bpython3?\b[^\n]*\s-i\b|for\s+\w+\s+in\s+sys\.stdin\b|\bstty\s+-echo\b/i;
 const RESUME_RETRY_PROMPT =
@@ -298,6 +321,70 @@ export class SwarmRuntime {
     return { harness: "codex", ...res, harnesses };
   }
   getCachedModels() { return this._cachedModels || this._localModels().models; }
+
+  async discoverEnvironment({ fresh = true, timeoutMs = 4000 } = {}) {
+    const detected = this.getHarnesses({ fresh });
+    const entries = await Promise.all(
+      HARNESSES.map(async (id) => {
+        const meta = detected[id] || { id, label: HARNESS_META[id]?.label || id, available: false, bin: null };
+        const base = {
+          id,
+          label: meta.label,
+          available: Boolean(meta.available),
+          bin: meta.bin || null,
+          defaultEffort: defaultEffortForHarness(id),
+          sandboxModel: HARNESS_SANDBOX_MODEL[id] || "unknown",
+        };
+        if (!base.available) return base;
+        try {
+          let listed;
+          if (id === "codex") {
+            try {
+              listed = await withTimeout(this.appServer.listModels({ all: false }), timeoutMs, "codex listModels");
+            } catch {
+              listed = this._localModels();
+            }
+          } else if (id === "claude" || id === "dsh") {
+            listed = this.drivers[id].listModels({ all: false });
+          } else if (id === "pi" || id === "omp") {
+            listed = await withTimeout(this.drivers[id].listModels({ all: false }), timeoutMs, `${id} listModels`);
+          }
+          return {
+            ...base,
+            defaultModel: listed?.defaultModel || null,
+            modelCount: Array.isArray(listed?.models) ? listed.models.length : 0,
+            ...(listed?.error ? { error: listed.error } : {}),
+          };
+        } catch (err) {
+          return {
+            ...base,
+            defaultModel: null,
+            modelCount: 0,
+            error: err?.message || String(err),
+          };
+        }
+      })
+    );
+    const rules = getCustomRules(this.rulesFile ? { rulesFile: this.rulesFile } : {});
+    const rulesBody = String(rules.body || "").trim();
+    const hasPersonalRules = Boolean(rules.exists && rulesBody);
+    const hasRoutingRules = hasPersonalRules && hasHarnessRoutingRule(rules);
+    const readyHarnesses = entries.filter((e) => e.available).map((e) => e.id);
+    const missingHarnesses = entries.filter((e) => !e.available).map((e) => e.id);
+    return {
+      harnesses: entries,
+      readyHarnesses,
+      missingHarnesses,
+      rules: {
+        exists: Boolean(rules.exists),
+        path: rules.path,
+        ruleCount: Array.isArray(rules.items) ? rules.items.length : 0,
+        hasPersonalRules,
+        hasRoutingRules,
+      },
+      onboardingRecommended: !hasRoutingRules,
+    };
+  }
 
   getGlobalFleet() {
     const fleet = [];
