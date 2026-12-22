@@ -317,9 +317,9 @@ test("6. dsh headless profile parsing is block-scoped/order-agnostic and built-i
       return log.patchEntries.find((e) => e.id === "agent-default-model")?.config;
     };
     assert.equal(modelConfigFor("w-default"), undefined, "matching custom profile default without reasoningEfforts omits redundant agent-default-model override");
-    assert.deepEqual(modelConfigFor("w-flash"), { provider: "deepseek-official", model: "deepseek-flash", reasoningEffort: "medium" });
-    assert.deepEqual(modelConfigFor("w-v4-flash"), { provider: "deepseek-official", model: "deepseek-v4-flash", reasoningEffort: "medium" });
-    assert.deepEqual(modelConfigFor("w-v4-pro"), { provider: "deepseek-official", model: "deepseek-v4-pro", reasoningEffort: "medium" });
+    assert.deepEqual(modelConfigFor("w-flash"), { provider: "deepseek-official", model: "deepseek-flash", reasoningEffort: "max" });
+    assert.deepEqual(modelConfigFor("w-v4-flash"), { provider: "deepseek-official", model: "deepseek-v4-flash", reasoningEffort: "max" });
+    assert.deepEqual(modelConfigFor("w-v4-pro"), { provider: "deepseek-official", model: "deepseek-v4-pro", reasoningEffort: "max" });
     assert.deepEqual(modelConfigFor("w-custom"), { provider: "bailian", model: "custom-slug" });
     assert.deepEqual(modelConfigFor("w-prefixed"), { provider: "openai", model: "gpt-5" });
 
@@ -347,7 +347,7 @@ test("6. dsh headless profile parsing is block-scoped/order-agnostic and built-i
       const m = rt.board.sessions.get(swarmId).members["w-model-only"];
       return m.state === "waiting" && m.turns >= 1;
     }, 10_000);
-    assert.deepEqual(modelConfigFor("w-model-only"), { provider: "deepseek-official", model: "profile-model-only", reasoningEffort: "medium" });
+    assert.deepEqual(modelConfigFor("w-model-only"), { provider: "deepseek-official", model: "profile-model-only", reasoningEffort: "max" });
 
     // Commented-out keys, trailing # comments, and sibling - insert: entries must not leak into the block.
     fs.writeFileSync(
